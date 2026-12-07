@@ -1,0 +1,20 @@
+[package]
+name = "xhci"
+description = "justOS driver: USB 3 host controllers (xHCI)"
+version = "1.1.0"
+edition.workspace = true
+publish.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "xhci"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+justdrv.workspace = true
+justusb.workspace = true
+
+[lints]
+workspace = true

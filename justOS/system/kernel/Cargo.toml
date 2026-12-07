@@ -1,0 +1,33 @@
+[package]
+name = "just-kernel"
+description = "The justOS kernel"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "just-kernel"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+justdk.workspace = true
+justfs.workspace = true
+justfat.workspace = true
+justntfs.workspace = true
+justgfx.workspace = true
+justtls.workspace = true
+justzip.workspace = true
+justjson.workspace = true
+justimage.workspace = true
+justaml.workspace = true
+justdeb.workspace = true
+justwifi.workspace = true
+justshell.workspace = true
+justsbc.workspace = true
+justkit.workspace = true
+
+[lints]
+workspace = true

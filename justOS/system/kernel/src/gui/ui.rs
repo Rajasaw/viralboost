@@ -1,0 +1,1071 @@
+//! Pieces the screens are built from, in just UI (github.com/justapps-it/
+//! justUi, the look of justOS): its colours, glass panels, tiles,
+//! soft-pixel symbols, white pill buttons, toggles, fields, and the loop
+//! that turns the mouse and keyboard into events. The components that are
+//! more than a few lines come from [`justkit`] ([`kit`]).
+
+use super::cursor::Cursor;
+use super::gfx::{Canvas, Rect};
+use super::text::{self, Font};
+use super::Display;
+use crate::dev::input::{self, KeyEvent};
+
+// ----------------------------------------------------------------------------
+// The colours
+//
+// just UI is dark glass: panels of the blurred wallpaper under a dark tint,
+// with a thin white line all round and a lighter one along the top; white
+// text, grey secondary text; translucent white for rows, the selected
+// thing and the pointer's. There is one look (the light theme of earlier
+// versions is gone; old settings files that name it are read as just UI).
+// The functions below ([`text`], [`well`], [`line`]...) are cheap.
+
+/// The colours of the interface (0xAARRGGBB).
+pub struct Palette {
+    /// The gradient of a panel, top to bottom.
+    pub panel_top: u32,
+    pub panel_bottom: u32,
+    /// Inner panes, fields, cards.
+    pub well: u32,
+    pub text: u32,
+    pub text_dim: u32,
+    pub text_faint: u32,
+    /// The thin line round panels, wells and buttons; separators.
+    pub line: u32,
+    /// The lighter line along the top of a panel.
+    pub sheen: u32,
+    /// The selected row or item, and the one under the pointer.
+    pub sel: u32,
+    pub hover: u32,
+    /// A faint pane drawn on a well (rows, cards inside a window).
+    pub pane: u32,
+    /// An empty cell of a slider; the track of a switch that is off.
+    pub cell: u32,
+    /// The gradient of a grey tile (window buttons), and its symbol.
+    pub knob_top: u32,
+    pub knob_bottom: u32,
+    pub knob_glyph: u32,
+    /// How strong shadows are, in percent of the dark theme's.
+    pub shadow: u32,
+}
+
+/// just UI's colours.
+pub const DARK: Palette = Palette {
+    // Popups and menus: glass that stays legible over windows.
+    panel_top: 0xF014_1620,
+    panel_bottom: 0xF010_1219,
+    // The content of a window, on its glass (black 35 %).
+    well: 0x5900_0000,
+    text: 0xFFFF_FFFF,
+    text_dim: 0xFF88_8888,
+    text_faint: 0xFF66_6666,
+    line: 0x1FFF_FFFF,
+    sheen: 0x2EFF_FFFF,
+    sel: 0x29FF_FFFF,
+    hover: 0x0FFF_FFFF,
+    pane: 0x09FF_FFFF,
+    cell: 0x1AFF_FFFF,
+    knob_top: 0xFF4A_4A53,
+    knob_bottom: 0xFF3A_3A42,
+    knob_glyph: 0xFFFF_FFFF,
+    shadow: 100,
+};
+
+/// The colours in use: just UI's.
+#[inline]
+pub fn palette() -> &'static Palette {
+    &DARK
+}
+
+/// just UI's components (buttons, rows, fields, alerts, Lucide's
+/// symbols...) on the system's fonts.
+pub fn kit() -> justkit::Kit<'static> {
+    justkit::Kit::new(text::all(), super::res::symbols())
+}
+
+/// Lucide's symbol `name` (a name of lucide.dev), if the atlas has it.
+pub fn symbol(name: &str) -> Option<char> {
+    justkit::icon(name)
+}
+
+#[inline]
+pub fn panel_top() -> u32 {
+    palette().panel_top
+}
+
+#[inline]
+pub fn panel_bottom() -> u32 {
+    palette().panel_bottom
+}
+
+#[inline]
+pub fn well() -> u32 {
+    palette().well
+}
+
+#[inline]
+pub fn text() -> u32 {
+    palette().text
+}
+
+#[inline]
+pub fn text_dim() -> u32 {
+    palette().text_dim
+}
+
+#[inline]
+pub fn text_faint() -> u32 {
+    palette().text_faint
+}
+
+#[inline]
+pub fn line() -> u32 {
+    palette().line
+}
+
+#[inline]
+pub fn sheen() -> u32 {
+    palette().sheen
+}
+
+#[inline]
+pub fn sel() -> u32 {
+    palette().sel
+}
+
+#[inline]
+pub fn hover() -> u32 {
+    palette().hover
+}
+
+#[inline]
+pub fn pane() -> u32 {
+    palette().pane
+}
+
+#[inline]
+pub fn cell() -> u32 {
+    palette().cell
+}
+
+/// The grey tile's gradient, top and bottom.
+#[inline]
+pub fn knob_grad() -> (u32, u32) {
+    let p = palette();
+    (p.knob_top, p.knob_bottom)
+}
+
+/// The colour of a symbol on a grey tile.
+#[inline]
+pub fn knob_glyph() -> u32 {
+    palette().knob_glyph
+}
+
+/// A shadow's `strength` (0..=255) in the theme in use.
+#[inline]
+pub fn shadow_strength(strength: u32) -> u32 {
+    strength * palette().shadow / 100
+}
+
+// Fixed colours.
+
+/// just UI's highlight: white (the text cursor, progress, focus, what is
+/// chosen). Text on it is [`INK`].
+pub const ACCENT: u32 = 0xFFFF_FFFF;
+/// Black, for text and symbols on white.
+pub const INK: u32 = 0xFF00_0000;
+/// Things that call for attention (just UI's warning amber).
+pub const ORANGE: u32 = 0xFFFC_D34D;
+/// The fill of primary buttons and switches that are on (white, a little
+/// greyer at the bottom), top and bottom. Text on it is [`INK`].
+pub const ORANGE_GRAD: (u32, u32) = (0xFFFF_FFFF, 0xFFEC_ECF0);
+/// just UI's tones: danger, success, warning.
+pub const RED: u32 = 0xFFF8_7171;
+pub const GREEN: u32 = 0xFF4A_DE80;
+pub const WARNING: u32 = 0xFFFC_D34D;
+/// A danger button's fill and text.
+pub const DANGER_FILL: u32 = 0x24EF_4444;
+pub const DANGER_TEXT: u32 = 0xFFFC_A5A5;
+/// The glow in the corner of a card.
+pub const GLOW: u32 = 0xFF3A_3A48;
+/// The light line along the top of a tile (whatever its colour).
+pub const TILE_SHEEN: u32 = 0x47FF_FFFF;
+
+// Text and glass straight on the wallpaper (the desktop clock, the
+// launcher, the overview, the lock screen): white, or ink where the
+// picture is light.
+pub const WHITE: u32 = 0xFFFF_FFFF;
+pub const WHITE_DIM: u32 = 0xFFCC_CCCC;
+pub const WHITE_FAINT: u32 = 0xFF88_8888;
+pub const INK_DIM: u32 = 0xFF4A_4850;
+/// just UI's glass over the wallpaper (the sidebar's rgba(16,18,26,.68),
+/// a little stronger where there is no blur under it).
+pub const GLASS_STRONG: u32 = 0xD910_121A;
+/// Light glass over the wallpaper (where a window will snap).
+pub const GLASS_LIGHT: u32 = 0x40FF_FFFF;
+/// The edge of glass: white 12 %.
+pub const GLASS_EDGE: u32 = 0x1FFF_FFFF;
+/// The tint of glass over the blurred wallpaper: rgba(12,14,20,.68).
+pub const GLASS_TINT: u32 = 0xAD0C_0E14;
+
+// ----------------------------------------------------------------------------
+// Surfaces
+
+/// The soft shadow under a surface, `size` units wide, at `strength`
+/// (0..=255, weaker in the light theme), with a thin darker one right under
+/// its edge.
+pub fn drop_shadow(c: &mut Canvas, r: Rect, rad: i32, size: i32, strength: u32) {
+    c.shadow(r, rad, size, shadow_strength(strength));
+    c.shadow(r, rad, 3, shadow_strength(strength * 2 / 3));
+}
+
+/// A panel (menus, popups, cards over the wallpaper): just UI's glass
+/// where the blurred wallpaper is not at hand, a thin white line all round
+/// and a lighter one along the top. No shadow: see [`drop_shadow`].
+pub fn panel(c: &mut Canvas, r: Rect, rad: i32) {
+    c.fill_round_grad(r, rad, panel_top(), panel_bottom());
+    c.stroke_round(r, rad, 1, line());
+    c.sheen_round(r, rad, 1, sheen());
+}
+
+/// A box on a window's content (cards, rows, fields' wells): just UI's
+/// translucent white with a thin white line.
+pub fn well_pane(c: &mut Canvas, r: Rect, rad: i32) {
+    c.fill_round(r, rad, 0x09FF_FFFF);
+    c.stroke_round(r, rad, 1, 0x14FF_FFFF);
+}
+
+/// A tile: a rounded rectangle with a vertical gradient (`grad`: top,
+/// bottom), the light line along its top and a small shadow under it.
+/// Square tiles take a corner of about a quarter of their side.
+pub fn tile(c: &mut Canvas, r: Rect, rad: i32, grad: (u32, u32)) {
+    c.shadow(r, rad, 2, shadow_strength(70));
+    c.fill_round_grad(r, rad, grad.0, grad.1);
+    c.sheen_round(r, rad, 1, TILE_SHEEN);
+}
+
+/// Lighter, for the thing under the pointer: `amount` (0..=255) of the way
+/// to white.
+pub fn lighten(c: u32, amount: u32) -> u32 {
+    (super::gfx::mix(c, 0xFFFF_FFFF, amount) & 0xFF_FFFF) | (c & 0xFF00_0000)
+}
+
+/// just UI's glass: the blurred wallpaper (`blur`, the size of the screen)
+/// under `tint`, a thin white line all round and a lighter one along the
+/// top, with a deep soft shadow.
+pub fn glass(c: &mut Canvas, blur: &Canvas, r: Rect, rad: i32, tint: u32) {
+    drop_shadow(c, r, rad, 30, 110);
+    glass_flat(c, blur, r, rad, tint);
+}
+
+/// [`glass`] without its shadow.
+pub fn glass_flat(c: &mut Canvas, blur: &Canvas, r: Rect, rad: i32, tint: u32) {
+    if blur.w > 0 && blur.h > 0 {
+        c.blit_round(blur, r, rad, tint);
+    } else {
+        c.fill_round(r, rad, tint | 0xF000_0000);
+    }
+    c.stroke_round(r, rad, 1, GLASS_EDGE);
+    c.sheen_round(r, rad, 1, sheen());
+}
+
+/// Glass for the dock and the widgets: [`glass`] with just UI's tint, with
+/// a shadow if asked.
+pub fn light_glass(c: &mut Canvas, blur: &Canvas, r: Rect, rad: i32, shadow: bool) {
+    if shadow {
+        drop_shadow(c, r, rad, 16, 55);
+    }
+    glass_flat(c, blur, r, rad, GLASS_TINT);
+}
+
+// ----------------------------------------------------------------------------
+// Soft pixels
+//
+// Symbols made of grid squares, as on justapps.it: corners that stick out
+// are rounded by half a cell, inside corners filled in by 0.38 of a cell.
+// A symbol is a few rows of text: '#' (or any other byte) fills a cell, '.'
+// or ' ' leaves it empty. Cell sizes are in thousandths of a unit, so a
+// symbol can have cells of 2.5 or 3.4 units and still look the same at any
+// scale.
+
+/// Close: a cross.
+pub const GLYPH_CLOSE: [&str; 5] = ["#...#", ".#.#.", "..#..", ".#.#.", "#...#"];
+
+/// The size of a soft-pixel symbol with cells `cell` thousandths of a unit
+/// wide, in thousandths of a unit.
+pub fn soft_size(rows: &[&str], cell: i32) -> (i32, i32) {
+    let cols = rows.iter().map(|r| r.len()).max().unwrap_or(0) as i32;
+    (cols * cell, rows.len() as i32 * cell)
+}
+
+/// Draws a soft-pixel symbol with its top-left corner at (`x`, `y`)
+/// thousandths of a unit, each filled cell in `color(byte)`.
+pub fn soft_pixels_at(c: &mut Canvas, rows: &[&str], x: i32, y: i32, cell: i32, color: &dyn Fn(u8) -> u32) {
+    let cols = rows.iter().map(|r| r.len()).max().unwrap_or(0);
+    if cols == 0 {
+        return;
+    }
+    let mut keys = alloc::vec![0u8; cols * rows.len()];
+    for (j, row) in rows.iter().enumerate() {
+        for (i, &b) in row.as_bytes().iter().enumerate() {
+            keys[j * cols + i] = if b == b'.' || b == b' ' { 0 } else { b };
+        }
+    }
+    c.soft_grid(&keys, cols as i32, x, y, cell, color);
+}
+
+/// Draws a soft-pixel symbol in one colour, centred in `r`, cells `cell`
+/// thousandths of a unit wide.
+pub fn soft_pixels_in(c: &mut Canvas, rows: &[&str], r: Rect, cell: i32, color: u32) {
+    soft_pixels_keyed(c, rows, r, cell, &|_| color);
+}
+
+/// Draws a soft-pixel symbol centred in `r`, each filled cell in
+/// `color(byte)` ('o' for the orange dot of a picture, say).
+pub fn soft_pixels_keyed(c: &mut Canvas, rows: &[&str], r: Rect, cell: i32, color: &dyn Fn(u8) -> u32) {
+    let (w, h) = soft_size(rows, cell);
+    soft_pixels_at(c, rows, r.x * 1000 + (r.w * 1000 - w) / 2, r.y * 1000 + (r.h * 1000 - h) / 2, cell, color);
+}
+
+/// Does text on the blurred wallpaper inside `r` read better dark? (The
+/// glass is light over a bright sky and dark over the woods.)
+pub fn wants_ink(blur: &Canvas, r: Rect) -> bool {
+    // The light tint adds about a quarter of white.
+    luminance(blur, r) * 3 / 4 + 0x40 > 128
+}
+
+/// The mean brightness (0..=255) of `blur` inside `r`, from a few samples.
+pub fn luminance(blur: &Canvas, r: Rect) -> u32 {
+    let mut sum = 0u64;
+    let mut n = 0u64;
+    let step_x = (r.w / 12).max(1);
+    let step_y = (r.h / 4).max(1);
+    let mut y = r.y + step_y / 2;
+    while y < r.bottom() {
+        let mut x = r.x + step_x / 2;
+        while x < r.right() {
+            let p = blur.get(x, y);
+            let (rr, gg, bb) = ((p >> 16) & 0xFF, (p >> 8) & 0xFF, p & 0xFF);
+            sum += (rr * 299 + gg * 587 + bb * 114) as u64 / 1000;
+            n += 1;
+            x += step_x;
+        }
+        y += step_y;
+    }
+    if n == 0 {
+        255
+    } else {
+        (sum / n) as u32
+    }
+}
+
+/// A glyph icon (white in the atlas) drawn in another colour.
+pub fn glyph(c: &mut Canvas, name: &str, size: i32, x: i32, y: i32, color: u32) {
+    super::res::draw_icon_tinted(c, name, size, x, y, color);
+}
+
+
+/// The area a panel's shadow reaches.
+pub fn with_shadow(r: Rect) -> Rect {
+    r.grow(24).offset(0, 7)
+}
+
+/// A label in small spaced capitals ("OGGI", "CERCA NEL WEB").
+pub fn caps(c: &mut Canvas, x: i32, y: i32, label: &str, color: u32) -> i32 {
+    let mut cx = x;
+    for ch in label.chars().flat_map(|ch| ch.to_uppercase()) {
+        let mut buf = [0u8; 4];
+        cx += text::draw(c, Font::Caps, cx, y, ch.encode_utf8(&mut buf), color) + 2;
+    }
+    cx - x
+}
+
+/// Width of [`caps`] text.
+pub fn caps_width(label: &str) -> i32 {
+    label.chars().flat_map(|ch| ch.to_uppercase()).map(|ch| text::advance(Font::Caps, ch) + 2).sum()
+}
+
+/// A button, as just UI draws it: a pill; `primary` is white with black
+/// text, the others translucent white with a thin line.
+pub fn button(c: &mut Canvas, r: Rect, label: &str, primary: bool, hover: bool) {
+    let b = justkit::Button { text: label, style: if primary { justkit::Style::Primary } else { justkit::Style::Secondary }, hover, ..Default::default() };
+    kit().button(c, r, &b);
+}
+
+/// A button that does harm (delete, erase): just UI's danger pill.
+pub fn button_danger(c: &mut Canvas, r: Rect, label: &str, hover: bool) {
+    let b = justkit::Button { text: label, style: justkit::Style::Danger, hover, ..Default::default() };
+    kit().button(c, r, &b);
+}
+
+/// A pill button in a colour of its own, `fg` its text.
+pub fn button_color(c: &mut Canvas, r: Rect, label: &str, bg: u32, fg: u32) {
+    let b = justkit::Button { text: label, fill: Some(bg), color: Some(fg), border: Some(0x1FFF_FFFF), ..Default::default() };
+    kit().button(c, r, &b);
+}
+
+/// A round button with a glyph from the icon set (or, with a name of
+/// lucide.dev, its symbol): just UI's toolbar button.
+pub fn icon_button(c: &mut Canvas, r: Rect, glyph: &str, hover: bool) {
+    let rad = r.w.min(r.h) / 2;
+    c.fill_round(r, rad, if hover { 0x1FFF_FFFF } else { 0x0FFF_FFFF });
+    c.stroke_round(r, rad, 1, if hover { 0x3DFF_FFFF } else { 0x1FFF_FFFF });
+    let s = r.w.min(r.h) * 9 / 20;
+    let ink = if hover { WHITE } else { 0xFFE4_E4E7 };
+    match symbol(lucide_name(glyph)) {
+        Some(ch) => kit().glyph(c, ch, s.max(12), r.x + (r.w - s.max(12)) / 2, r.y + (r.h - s.max(12)) / 2, ink),
+        None => {
+            let s = r.w * 5 / 9;
+            self::glyph(c, glyph, s, r.x + (r.w - s) / 2, r.y + (r.h - s) / 2, ink);
+        }
+    }
+}
+
+/// The Lucide symbol for a glyph of the old icon set ("g-search" is
+/// "search"); other names as they are.
+pub fn lucide_name(glyph: &str) -> &str {
+    match glyph {
+        "g-search" => "search",
+        "g-back" => "chevron-left",
+        "g-forward" => "chevron-right",
+        "g-plus" => "plus",
+        "g-trash" => "trash-2",
+        "g-close" => "x",
+        "g-more" => "ellipsis",
+        "g-grid" => "layout-grid",
+        "g-home" => "house",
+        "g-reload" => "refresh-cw",
+        "g-folder" => "folder",
+        "g-down" => "chevron-down",
+        "g-max" => "maximize-2",
+        "g-play" | "g-play-dark" => "play",
+        "g-pause" | "g-pause-dark" => "pause",
+        "g-prev" => "skip-back",
+        "g-next" => "skip-forward",
+        "g-note" => "music",
+        "g-sun" => "sun",
+        "g-moon" => "moon",
+        "g-bell" => "bell",
+        "g-lock" => "lock",
+        "g-mute" => "volume-x",
+        "g-volume" => "volume-2",
+        "g-wifi" => "wifi",
+        "g-bluetooth" => "bluetooth",
+        "g-plane" => "plane",
+        "g-power" => "power",
+        "g-battery" => "battery",
+        "g-cloud" => "cloud",
+        other => other,
+    }
+}
+
+/// An on/off switch, just UI's: a grey track with a white square knob;
+/// on, a white track with a dark round knob. 54 x 34 at most, centred in
+/// `r` (smaller where `r` is).
+pub fn toggle(c: &mut Canvas, r: Rect, on: bool) {
+    let h = r.h.min(34).min(r.w * 34 / 54);
+    let w = h * 54 / 34;
+    let t = Rect::new(r.x + (r.w - w) / 2, r.y + (r.h - h) / 2, w, h);
+    let pad = (h * 4 / 34).max(2);
+    let d = h - 2 * pad;
+    if on {
+        c.fill_round(t, h / 2, WHITE);
+        c.fill_circle(t.right() - pad - d / 2, t.y + h / 2, d / 2, 0xFF0B_0C10);
+    } else {
+        c.fill_round(t, h / 2, knob_grad().0);
+        let knob = Rect::new(t.x + pad, t.y + pad, d, d);
+        c.fill_round(knob, d * 9 / 26, WHITE);
+    }
+}
+
+/// A bar that fills up from the left (`value` in 0..=1000): just UI's
+/// progress, white on a faint track; with `accent` false a little dimmer.
+pub fn cell_bar(c: &mut Canvas, r: Rect, value: u32, accent: bool) {
+    let h = r.h.clamp(4, 8);
+    let track = Rect::new(r.x, r.y + (r.h - h) / 2, r.w, h);
+    c.fill_round(track, h / 2, 0x1AFF_FFFF);
+    let w = (r.w as i64 * value.min(1000) as i64 / 1000) as i32;
+    if w > 0 {
+        c.fill_round(Rect::new(track.x, track.y, w.max(h), h), h / 2, if accent { WHITE } else { 0xFFCC_CCCC });
+    }
+}
+
+/// A horizontal slider; `value` in 0..=1000: the bar of [`cell_bar`] with
+/// a white knob.
+pub fn slider(c: &mut Canvas, r: Rect, value: u32) {
+    cell_bar(c, r, value, true);
+    let d = r.h.clamp(12, 20);
+    let x = r.x + (r.w as i64 * value.min(1000) as i64 / 1000) as i32;
+    let knob = Rect::new((x - d / 2).clamp(r.x, r.right() - d), r.y + (r.h - d) / 2, d, d);
+    c.shadow(knob, d / 2, 4, shadow_strength(110));
+    c.fill_circle(knob.x + d / 2, knob.y + d / 2, d / 2, WHITE);
+}
+
+/// The slider value (0..=1000) for a pointer at `x`.
+pub fn slider_value(r: Rect, x: i32) -> u32 {
+    ((x - r.x).clamp(0, r.w.max(1)) as i64 * 1000 / r.w.max(1) as i64) as u32
+}
+
+/// The parts of a segmented control (3 apart, as a ButtonGroup's).
+pub fn segments(r: Rect, n: usize) -> alloc::vec::Vec<Rect> {
+    let n = n.max(1) as i32;
+    let gap = 3;
+    let w = (r.w - gap * (n - 1)) / n;
+    (0..n).map(|i| Rect::new(r.x + i * (w + gap), r.y, if i == n - 1 { r.right() - (r.x + i * (w + gap)) } else { w }, r.h)).collect()
+}
+
+/// A ButtonGroup in a row ("Mese / Settimana / Giorno"): faint segments
+/// joined by their corners, the chosen one a pill (the corner game).
+pub fn segmented(c: &mut Canvas, r: Rect, labels: &[&str], sel: usize) {
+    segmented_hover(c, r, labels, sel, None);
+}
+
+/// [`segmented`] with the segment under the pointer.
+pub fn segmented_hover(c: &mut Canvas, r: Rect, labels: &[&str], sel: usize, hover: Option<usize>) {
+    let k = kit();
+    let n = labels.len();
+    let outer = (r.h / 2).min(justkit::kit::size::GROUP_RADIUS);
+    let inner = justkit::kit::size::SEGMENT_RADIUS;
+    for (i, (s, label)) in segments(r, n).iter().zip(labels).enumerate() {
+        let radii = justkit::group_corners(i, n, Some(sel), outer, inner, true);
+        k.segment(c, *s, radii, label, None, i == sel, hover == Some(i), false, true);
+    }
+}
+
+/// The edge of a field: brighter while typing into it.
+fn field_edge(focused: bool) -> u32 {
+    if focused {
+        0x66FF_FFFF
+    } else {
+        0x1FFF_FFFF
+    }
+}
+
+/// A search field with its magnifier: just UI's SearchBar.
+pub fn search_field(c: &mut Canvas, r: Rect, value: &str, placeholder: &str, focused: bool) {
+    let f = justkit::Field { kind: justkit::FieldKind::Search, text: value, placeholder, icon: symbol("search"), focused, caret: focused, lines: 1, ..Default::default() };
+    kit().field(c, r, &f);
+}
+
+/// A one-line text field: just UI's Input.
+pub fn text_field(c: &mut Canvas, r: Rect, value: &str, placeholder: &str, focused: bool) {
+    let f = justkit::Field { text: value, placeholder, focused, caret: focused, lines: 1, ..Default::default() };
+    kit().field(c, r, &f);
+}
+
+/// Applies a key to a text value; returns whether it changed.
+pub fn edit_text(value: &mut alloc::string::String, ev: &KeyEvent, max: usize) -> bool {
+    use crate::dev::input::Key;
+    match ev.key {
+        Key::Backspace => value.pop().is_some(),
+        Key::Char(ch) if !ev.ctrl && !ch.is_control() && value.chars().count() < max => {
+            value.push(ch);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Selected text, in every field and text area (translucent blue, as on
+/// macOS).
+pub const TEXT_SELECTION: u32 = 0x660A_84FF;
+
+/// A line of text being edited, for the fields that need more than
+/// [`edit_text`]: a caret, a selection (from `anchor` to `caret`) and the
+/// keys of a text field everywhere (arrows, Home, End, Backspace, Delete,
+/// Shift to select, Ctrl+A, C, X and V).
+pub struct LineEdit {
+    pub text: alloc::string::String,
+    /// Byte offsets into `text`, on character boundaries.
+    caret: usize,
+    anchor: usize,
+    max: usize,
+}
+
+impl LineEdit {
+    /// `text` with the caret at its end; at most `max` characters.
+    pub fn new(text: &str, max: usize) -> LineEdit {
+        LineEdit { text: text.into(), caret: text.len(), anchor: text.len(), max }
+    }
+
+    /// Replaces the text, caret at the end.
+    pub fn set(&mut self, text: &str) {
+        self.text = text.into();
+        self.caret = self.text.len();
+        self.anchor = self.caret;
+    }
+
+    /// Selects the name before the extension ("Senza titolo" of "Senza
+    /// titolo.txt"), so what is typed replaces it and keeps the type.
+    pub fn select_stem(&mut self) {
+        self.anchor = 0;
+        self.caret = self.text.rfind('.').filter(|&i| i > 0).unwrap_or(self.text.len());
+    }
+
+    pub fn select_all(&mut self) {
+        self.anchor = 0;
+        self.caret = self.text.len();
+    }
+
+    fn range(&self) -> (usize, usize) {
+        (self.anchor.min(self.caret), self.anchor.max(self.caret))
+    }
+
+    fn delete_selection(&mut self) -> bool {
+        let (a, b) = self.range();
+        if a == b {
+            return false;
+        }
+        self.text.replace_range(a..b, "");
+        self.caret = a;
+        self.anchor = a;
+        true
+    }
+
+    fn insert(&mut self, s: &str) -> bool {
+        let deleted = self.delete_selection();
+        let room = self.max.saturating_sub(self.text.chars().count());
+        let s: alloc::string::String = s.chars().filter(|c| !c.is_control()).take(room).collect();
+        if s.is_empty() {
+            return deleted;
+        }
+        self.text.insert_str(self.caret, &s);
+        self.caret += s.len();
+        self.anchor = self.caret;
+        true
+    }
+
+    fn prev(&self, i: usize) -> usize {
+        self.text[..i].char_indices().next_back().map_or(0, |(j, _)| j)
+    }
+
+    fn next(&self, i: usize) -> usize {
+        self.text[i..].chars().next().map_or(i, |c| i + c.len_utf8())
+    }
+
+    fn go(&mut self, to: usize, extend: bool) {
+        self.caret = to;
+        if !extend {
+            self.anchor = to;
+        }
+    }
+
+    /// Applies a key; whether the text, the caret or the selection changed.
+    pub fn key(&mut self, ev: &KeyEvent) -> bool {
+        use crate::dev::input::Key;
+        let before = (self.caret, self.anchor);
+        let (a, b) = self.range();
+        match ev.key {
+            Key::Char(ch) if ev.ctrl => match ch.to_ascii_lowercase() {
+                'a' => self.select_all(),
+                'c' if a < b => copy(&self.text[a..b]),
+                'x' if a < b => {
+                    copy(&self.text[a..b]);
+                    return self.delete_selection();
+                }
+                'v' => {
+                    let p = paste();
+                    return self.insert(p.lines().next().unwrap_or(""));
+                }
+                _ => return false,
+            },
+            Key::Char(ch) if !ch.is_control() => {
+                let mut buf = [0u8; 4];
+                return self.insert(ch.encode_utf8(&mut buf));
+            }
+            Key::Backspace => {
+                if self.delete_selection() {
+                    return true;
+                }
+                if self.caret == 0 {
+                    return false;
+                }
+                let p = self.prev(self.caret);
+                self.text.replace_range(p..self.caret, "");
+                self.go(p, false);
+                return true;
+            }
+            Key::Delete => {
+                if self.delete_selection() {
+                    return true;
+                }
+                if self.caret >= self.text.len() {
+                    return false;
+                }
+                let n = self.next(self.caret);
+                self.text.replace_range(self.caret..n, "");
+                return true;
+            }
+            // Without Shift an arrow ends a selection at its side.
+            Key::Left => {
+                let to = if a < b && !ev.shift { a } else { self.prev(self.caret) };
+                self.go(to, ev.shift);
+            }
+            Key::Right => {
+                let to = if a < b && !ev.shift { b } else { self.next(self.caret) };
+                self.go(to, ev.shift);
+            }
+            Key::Home => self.go(0, ev.shift),
+            Key::End => self.go(self.text.len(), ev.shift),
+            _ => return false,
+        }
+        (self.caret, self.anchor) != before
+    }
+
+    /// Where the text starts in `r`: scrolled left when the caret would
+    /// be past the end.
+    fn origin(&self, r: Rect) -> i32 {
+        let cx = text::width(FIELD_FONT, &self.text[..self.caret]);
+        r.x + 16 - (cx - (r.w - 36)).max(0)
+    }
+
+    /// A click at `x` in the field `r`: the caret goes to the nearest
+    /// character boundary (`double`: the whole text is selected).
+    pub fn press(&mut self, r: Rect, x: i32, double: bool) {
+        if double {
+            self.select_all();
+            return;
+        }
+        let x0 = self.origin(r);
+        let mut best = (i32::MAX, 0);
+        for i in self.text.char_indices().map(|(i, _)| i).chain(core::iter::once(self.text.len())) {
+            let d = (x0 + text::width(FIELD_FONT, &self.text[..i]) - x).abs();
+            if d < best.0 {
+                best = (d, i);
+            }
+        }
+        self.go(best.1, false);
+    }
+
+    /// Draws it as a [`text_field`], with the selection and the caret.
+    pub fn draw(&self, c: &mut Canvas, r: Rect, placeholder: &str, focused: bool) {
+        let rad = justkit::kit::size::INPUT_RADIUS.min(r.h / 2);
+        c.fill_round(r, rad, FIELD);
+        c.stroke_round(r, rad, 1, field_edge(focused));
+        let f = FIELD_FONT;
+        let (lh, _) = text::metrics(f);
+        let ty = r.y + (r.h - lh) / 2;
+        if self.text.is_empty() {
+            text::draw(c, f, r.x + 16, ty, placeholder, text_faint());
+        }
+        let x0 = self.origin(r);
+        let saved = c.clip();
+        c.set_clip(saved.intersect(&Rect::new(r.x + 10, r.y, r.w - 20, r.h)));
+        let (a, b) = self.range();
+        if focused && a < b {
+            let xa = x0 + text::width(f, &self.text[..a]);
+            let xb = x0 + text::width(f, &self.text[..b]);
+            c.fill_round(Rect::new(xa, ty, xb - xa + 2, lh), 4, TEXT_SELECTION);
+        }
+        text::draw(c, f, x0, ty, &self.text, text());
+        if focused {
+            let cx = x0 + text::width(f, &self.text[..self.caret]);
+            c.fill(Rect::new(cx + 1, ty + 2, 2, lh - 4), ACCENT);
+        }
+        c.set_clip(saved);
+    }
+}
+
+/// The well of a field: black 45 %.
+pub const FIELD: u32 = 0x7300_0000;
+/// The face of the text in fields.
+pub const FIELD_FONT: Font = Font::Text16;
+
+/// What the event loop hands to a screen.
+#[derive(Clone, Copy, Debug)]
+pub enum Event {
+    /// The left button went down (`double`: the second click of a pair).
+    Press {
+        x: i32,
+        y: i32,
+        double: bool,
+    },
+    /// The right button went down.
+    Menu {
+        x: i32,
+        y: i32,
+    },
+    /// The left button went up.
+    Release,
+    /// The pointer moved (with the left button `held` or not).
+    Move {
+        x: i32,
+        y: i32,
+        held: bool,
+    },
+    /// The wheel turned (positive: scroll down).
+    Wheel {
+        lines: i32,
+    },
+    Key(KeyEvent),
+    /// About ten times a second, for clocks and blinking.
+    Tick,
+    /// As often as the screen can be drawn, while the view animates.
+    Frame,
+}
+
+/// A screen the loop drives: it handles events and draws damaged areas.
+pub trait View {
+    /// Returns true to leave the loop.
+    fn event(&mut self, l: &mut Looper, ev: Event) -> bool;
+    /// Draws everything inside `r` (the canvas is clipped to it).
+    fn draw(&mut self, c: &mut Canvas, r: Rect);
+    /// The screen changed size.
+    fn resized(&mut self, _w: i32, _h: i32) {}
+    /// Is something moving? The loop then sends [`Event::Frame`] for every
+    /// frame instead of resting between events.
+    fn animating(&self) -> bool {
+        false
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Animation
+
+/// A transition that runs for a fixed time, whatever the frame rate: each
+/// frame asks how far along it is.
+#[derive(Clone, Copy, Debug)]
+pub struct Anim {
+    start: u64,
+    ms: u64,
+}
+
+impl Anim {
+    pub fn new(ms: u64) -> Anim {
+        Anim { start: crate::time::uptime_ms(), ms: ms.max(1) }
+    }
+
+    /// Progress, 0..=1000.
+    pub fn t(&self) -> u32 {
+        let el = crate::time::uptime_ms().saturating_sub(self.start);
+        (el.min(self.ms) * 1000 / self.ms) as u32
+    }
+
+    pub fn done(&self) -> bool {
+        self.t() >= 1000
+    }
+
+    /// Eased progress (fast start, gentle stop), 0..=1000.
+    pub fn out(&self) -> u32 {
+        ease_out(self.t())
+    }
+
+    pub fn in_out(&self) -> u32 {
+        ease_in_out(self.t())
+    }
+
+    /// Milliseconds since it started.
+    pub fn elapsed(&self) -> u64 {
+        crate::time::uptime_ms().saturating_sub(self.start)
+    }
+}
+
+/// Cubic ease-out: 1 - (1 - t)^3, in 1/1000.
+pub fn ease_out(t: u32) -> u32 {
+    let u = 1000 - t.min(1000) as u64;
+    (1000 - u * u * u / 1_000_000) as u32
+}
+
+/// Cubic ease-in-out, in 1/1000.
+pub fn ease_in_out(t: u32) -> u32 {
+    let t = t.min(1000) as u64;
+    if t < 500 {
+        (4 * t * t * t / 1_000_000) as u32
+    } else {
+        let u = 1000 - t;
+        (1000 - 4 * u * u * u / 1_000_000) as u32
+    }
+}
+
+/// `a` to `b` at `t` (0..=1000).
+pub fn lerp(a: i32, b: i32, t: u32) -> i32 {
+    a + ((b - a) as i64 * t as i64 / 1000) as i32
+}
+
+pub fn lerp_rect(a: Rect, b: Rect, t: u32) -> Rect {
+    Rect::new(lerp(a.x, b.x, t), lerp(a.y, b.y, t), lerp(a.w, b.w, t), lerp(a.h, b.h, t))
+}
+
+/// `r` scaled by `permille` around its centre.
+pub fn scale_rect(r: Rect, permille: i32) -> Rect {
+    let w = (r.w as i64 * permille as i64 / 1000) as i32;
+    let h = (r.h as i64 * permille as i64 / 1000) as i32;
+    Rect::new(r.x + (r.w - w) / 2, r.y + (r.h - h) / 2, w, h)
+}
+
+
+
+// ----------------------------------------------------------------------------
+// Clipboard
+
+static CLIPBOARD: crate::sync::IrqLock<alloc::string::String> = crate::sync::IrqLock::new(alloc::string::String::new());
+
+pub fn copy(text: &str) {
+    *CLIPBOARD.lock() = alloc::string::String::from(text);
+}
+
+pub fn paste() -> alloc::string::String {
+    CLIPBOARD.lock().clone()
+}
+
+/// Mouse, keyboard and screen updates for one interactive screen.
+pub struct Looper {
+    pub cursor: Cursor,
+    dirty: Rect,
+    last_click: (u64, i32, i32),
+    last_tick: u64,
+}
+
+impl Looper {
+    pub fn new(d: &Display) -> Looper {
+        let (w, h) = (d.width(), d.height());
+        input::set_capture(true);
+        input::take_clicks();
+        Looper { cursor: Cursor::new(w, h, d.scale()), dirty: Rect::EMPTY, last_click: (0, -100, -100), last_tick: 0 }
+    }
+
+    /// Marks part of the screen to be drawn again.
+    pub fn damage(&mut self, r: Rect) {
+        self.dirty = self.dirty.union(&r);
+    }
+
+    pub fn damage_all(&mut self, d: &Display) {
+        self.damage(d.scene.bounds());
+    }
+
+    /// Waits for the next events and passes each to `handle`; redraws the
+    /// damaged area with `draw` after each batch. Returns when `handle`
+    /// returns true.
+    ///
+    /// Frames are paced (see [`super::pace`]): one at most every period of
+    /// the cap, the pointer included; while nothing moves the loop draws
+    /// nothing and sleeps until something wakes it, or the next tick (every
+    /// 100 ms, for the clock and the like).
+    pub fn run(&mut self, d: &mut Display, view: &mut dyn View) {
+        use super::pace;
+        // When the next frame may start (uptime, ns).
+        let mut due = 0u64;
+        loop {
+            pace::sleep_until(due);
+            pace::woke();
+            let start = crate::time::uptime_ns();
+            if super::take_redraw() {
+                d.follow_framebuffer();
+                self.damage_all(d);
+            }
+            if crate::dev::display::take_changed() {
+                // A monitor came or went: the same resolution, laid out on
+                // the monitors there are now.
+                super::request_mode(d.mode());
+            }
+            if let Some(mode) = super::take_mode_request() {
+                self.cursor.hide(d);
+                match d.set_mode(mode) {
+                    Ok(()) => {
+                        self.cursor.set_scale(d.scale());
+                        view.resized(d.width(), d.height());
+                        self.damage_all(d);
+                    }
+                    Err(e) => crate::warn!("gui", "{}x{}: {e}", mode.width, mode.height),
+                }
+            }
+            if super::take_scale_request() {
+                self.cursor.hide(d);
+                if d.apply_scale() {
+                    self.cursor.set_scale(d.scale());
+                    view.resized(d.width(), d.height());
+                }
+                self.damage_all(d);
+            }
+            let mut events: alloc::vec::Vec<Event> = alloc::vec::Vec::new();
+            let (w, h) = (d.width(), d.height());
+            let moved = self.cursor.poll(w, h);
+            let (x, y) = (self.cursor.x, self.cursor.y);
+            let b = self.cursor.buttons;
+            if moved {
+                events.push(Event::Move { x, y, held: b & 1 != 0 });
+            }
+            // Clicks in the order they happened, even if quicker than a frame.
+            for (button, down, rx, ry) in input::take_clicks() {
+                let (cx, cy) = self.cursor.click_at(rx, ry, w, h);
+                match (button, down) {
+                    (0, true) => {
+                        let now = crate::time::uptime_ms();
+                        let (t, px, py) = self.last_click;
+                        let double = now - t < 450 && (px - cx).abs() < 6 && (py - cy).abs() < 6;
+                        self.last_click = if double { (0, -100, -100) } else { (now, cx, cy) };
+                        events.push(Event::Press { x: cx, y: cy, double });
+                    }
+                    (0, false) => events.push(Event::Release),
+                    (1, true) => events.push(Event::Menu { x: cx, y: cy }),
+                    _ => {}
+                }
+            }
+            if self.cursor.scrolled != 0 {
+                events.push(Event::Wheel { lines: self.cursor.scrolled });
+            }
+            while let Some(k) = input::gui_key() {
+                events.push(Event::Key(k));
+            }
+            let now = crate::time::uptime_ms();
+            if now - self.last_tick >= 100 {
+                self.last_tick = now;
+                events.push(Event::Tick);
+            }
+            let animating = view.animating();
+            if animating {
+                events.push(Event::Frame);
+            }
+            for ev in events {
+                if view.event(self, ev) {
+                    self.flush(d, view);
+                    return;
+                }
+            }
+            if moved {
+                self.cursor.hide(d);
+            }
+            let drew = self.flush(d, view);
+            if moved {
+                self.cursor.show(d);
+            }
+            crate::connect::screen::offer(&d.scene, self.cursor.x, self.cursor.y, drew || moved);
+            if drew || moved || animating {
+                // A frame: the next one a period later.
+                if drew || moved {
+                    pace::frame(start, crate::time::uptime_ns());
+                }
+                due = pace::next_due(due, start);
+            } else {
+                // Nothing moves: rest until input, a window's new picture,
+                // the next look or the next tick.
+                let to_tick = (self.last_tick + 100).saturating_sub(crate::time::uptime_ms());
+                input::wait_gui(IDLE_LOOK_MS.min(to_tick).max(1));
+            }
+        }
+    }
+
+    /// Draws and shows the damaged area; whether there was one.
+    fn flush(&mut self, d: &mut Display, view: &mut dyn View) -> bool {
+        let r = self.dirty.intersect(&d.scene.bounds());
+        self.dirty = Rect::EMPTY;
+        if r.is_empty() {
+            return false;
+        }
+        d.scene.set_clip(r);
+        view.draw(&mut d.scene, r);
+        d.scene.reset_clip();
+        d.present(r);
+        if r.overlaps(&self.cursor.rect()) {
+            self.cursor.show(d);
+        }
+        true
+    }
+}
+
+/// While nothing moves, how often the loop looks around anyway. What has
+/// something to show wakes it (input, a window's new picture, Linux
+/// programs' windows, the terminal's text, new windows and requests from
+/// other threads: `input::wake_gui` and `wake_gui_soon`), so this is a
+/// safety net for what does not, at the pace of the tick.
+const IDLE_LOOK_MS: u64 = 100;

@@ -1,0 +1,121 @@
+#!/bin/sh
+# Wine's DLLs that justOS changes (the 64-bit ones, of Windows's side)
+# built from Wine's own sources with its patches (tools/linux/wine/*.patch),
+# in place of Debian's in the tree:
+#  - ntdll-privatepath.patch: programs find the assemblies their
+#    <exe>.config puts in a folder of their own (AutoCAD's installer,
+#    Setup.exe.config: privatePath="ODIS");
+#  - ntdll-chromium-nogpu.patch: programs built on Chromium (Electron,
+#    CEF) draw in software inside the process that owns their window:
+#    Skia on llvmpipe fails and leaves their windows black;
+#  - stubs-electron.patch: functions Wine 10.0 leaves out (pen and touch
+#    devices, snapped windows, conditional ACEs, AppContainer SIDs, UI
+#    Automation) answer "not here", as Windows does without them. Chromium
+#    (Electron, so AutoCAD's sign-in window) loads them when first called
+#    and stops the program on purpose when one is missing;
+#  - wintrust-msix-timestamp.patch: WinVerifyTrust takes the signature of
+#    an MSIX package (AppxSignature.p7x, given as a blob, as the MSIX SDK
+#    does) and checks a signature at the time of its RFC 3161 time stamp,
+#    once the stamp is verified (its signature, its digest, that it stamps
+#    that signature, and a time stamping authority trusted then), as
+#    Windows does: AutoCAD's packages are signed with a certificate that
+#    has since expired, and without this the installer stops (0x8bad0042);
+#  - kernelbase-regf-hives.patch: RegLoadAppKeyW (a stub in Wine 10.0,
+#    with a made-up handle) and RegLoadKeyW read Windows's binary hives
+#    ("regf": the Registry.dat of an MSIX package) into a volatile key of
+#    Wine's registry, whose server reads only its own text format. AutoCAD's
+#    packages put their registry so, and without this the installer stops
+#    in WriteAdIXRegistry (0x80070006, invalid handle);
+#  - server-services-session0.patch (the wineserver, a Unix program, also
+#    built here in place of Debian's wineserver64, same version and paths):
+#    the list of processes puts services.exe in session 0, as on Windows.
+#    Services written in Go (AutoCAD's CER service) or .NET look for a
+#    parent services.exe in session 0 before they talk to it as services;
+#    in Wine every process is in session 1, so they ran as console
+#    programs and their installers failed (error 1053, then MSI 1627).
+#
+# Of Debian's patches of Wine 10.0, the one for binutils 2.44 changes how
+# winebuild lays out delay imports (without it the build's ntdll.dll
+# crashes in LdrResolveDelayLoadedAPI with DLLs built so, as Debian's are):
+# it is here as debian-binutils2.44.patch, from Debian's wine 10.0~repack-6
+# (LGPL, like Wine). So is debian-temporary-directory.patch, for the
+# wineserver: Debian's ntdll.so looks for the server in a directory of its
+# own (/tmp/wine-XXXXXX), and the wineserver built here must make the same
+# one; and debian-protocol-version.patch gives it Debian's protocol number
+# (1: Debian makes server_protocol.h anew, Wine's release says 855). The
+# others change only ntdll's Unix side (ntdll.so,
+# which stays Debian's), so Wine's 10.0 release with these patches builds
+# the same Windows side as Debian's plus the changes. It is built only when
+# the tree has Wine 10.0, and needs a MinGW compiler for x86_64 (Debian and
+# Ubuntu: gcc-mingw-w64-x86-64), flex and bison; without them the tree
+# keeps Debian's ntdll.dll and a warning says so.
+#
+# The source comes from dl.winehq.org, checked against its SHA-256, and is
+# kept in the cache folder with the build (a second run only copies).
+#
+# Usage: tools/linux/winentdll.sh <tree> [cache]   (default build/winentdll)
+set -eu
+OUT=${1:?usage: winentdll.sh <tree> [cache]}
+CACHE=${2:-build/winentdll}
+HERE=$(cd "$(dirname "$0")" && pwd)
+VERSION=10.0
+SUM=c5e0b3f5f7efafb30e9cd4d9c624b85c583171d33549d933cd3402f341ac3601
+WIN=$OUT/usr/lib/x86_64-linux-gnu/wine/x86_64-windows
+DLLS="ntdll user32 advapi32 userenv uiautomationcore wintrust kernelbase"
+
+[ -f "$WIN/ntdll.dll" ] || exit 0
+if ! grep -q "^wine $VERSION~" "$OUT/usr/PACKAGES" 2>/dev/null; then
+    echo "winentdll: the tree's Wine is not $VERSION, its ntdll.dll stays Debian's" >&2
+    exit 0
+fi
+for tool in x86_64-w64-mingw32-gcc flex bison; do
+    if ! command -v $tool > /dev/null; then
+        echo "winentdll: warning: no $tool, ntdll.dll stays Debian's (programs that keep their assemblies in a folder of their own will not start)" >&2
+        exit 0
+    fi
+done
+
+mkdir -p "$CACHE"
+CACHE=$(cd "$CACHE" && pwd)
+# The build is kept for these patches: any change to them builds again.
+STAMP=$(cat "$HERE"/wine/*.patch | sha256sum | cut -c1-16)
+BUILT=$CACHE/dlls-$STAMP
+if [ ! -d "$BUILT" ]; then
+    TAR=$CACHE/wine-$VERSION.tar.xz
+    if [ ! -f "$TAR" ] || ! echo "$SUM  $TAR" | sha256sum -c --status; then
+        echo "winentdll: downloading wine-$VERSION.tar.xz"
+        curl -sSfL -o "$TAR.part" "https://dl.winehq.org/wine/source/$VERSION/wine-$VERSION.tar.xz"
+        echo "$SUM  $TAR.part" | sha256sum -c --status || { echo "winentdll: wine-$VERSION.tar.xz: wrong SHA-256" >&2; rm -f "$TAR.part"; exit 1; }
+        mv "$TAR.part" "$TAR"
+    fi
+    rm -rf "$CACHE/src" "$CACHE/build"
+    mkdir -p "$CACHE/src" "$CACHE/build"
+    tar -xJf "$TAR" -C "$CACHE/src"
+    for p in "$HERE"/wine/*.patch; do
+        patch -d "$CACHE/src/wine-$VERSION" -p1 -s < "$p"
+    done
+    echo "winentdll: building $DLLS (log: $CACHE/build/build.log)"
+    # Only what these DLLs need: no Unix libraries, one architecture.
+    # Debian's paths, for the wineserver (it finds its NLS files by them).
+    (cd "$CACHE/build" && "$CACHE/src/wine-$VERSION/configure" --enable-win64 --enable-archs=x86_64 \
+        --prefix=/usr --bindir=/usr/lib/wine --datadir=/usr/share/wine \
+        --without-x --without-freetype --without-gstreamer --without-cups --without-sane --without-krb5 \
+        --without-gphoto --without-pulse --without-alsa --without-vulkan --without-opengl --without-wayland \
+        --without-dbus --without-netapi --without-unwind --without-gnutls --without-pcap --without-usb \
+        --without-v4l2 --without-udev --without-capi --without-sdl --without-osmesa --without-ffmpeg \
+        > build.log 2>&1 && make -j"$(nproc)" $(for d in $DLLS; do echo dlls/$d/x86_64-windows/$d.dll; done) server/wineserver >> build.log 2>&1) \
+        || { echo "winentdll: the build failed, see $CACHE/build/build.log; its errors:" >&2
+             grep -a -B2 -A6 "error:" "$CACHE/build/build.log" | head -60 >&2
+             tail -15 "$CACHE/build/build.log" >&2; exit 1; }
+    mkdir -p "$BUILT.part"
+    for d in $DLLS; do cp "$CACHE/build/dlls/$d/x86_64-windows/$d.dll" "$BUILT.part/"; done
+    cp "$CACHE/build/server/wineserver" "$BUILT.part/wineserver64"
+    strip "$BUILT.part/wineserver64" 2>/dev/null || true
+    mv "$BUILT.part" "$BUILT"
+    rm -rf "$CACHE/src" "$CACHE/build"
+fi
+for d in $DLLS; do cp "$BUILT/$d.dll" "$WIN/$d.dll"; done
+if [ -f "$OUT/usr/lib/wine/wineserver64" ]; then
+    cp "$BUILT/wineserver64" "$OUT/usr/lib/wine/wineserver64"
+fi
+echo "winentdll: $DLLS and the wineserver of Wine $VERSION with $(ls "$HERE"/wine/*.patch | wc -l) patches"

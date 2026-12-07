@@ -1,0 +1,20 @@
+Benvenuto in justOS!
+
+Per cominciare:
+
+  - Il dock in basso apre le app: File, Editor di testo, Note, Calendario,
+    Foto, Musica, Calcolatrice, il Negozio e le Impostazioni.
+  - Ctrl+Spazio (o l'icona Applicazioni) mostra tutte le app, con la ricerca.
+  - Nel Negozio trovi giochi e app da installare con un clic.
+  - Il volume e la rete sono nel centro di controllo, in alto a destra.
+  - Alt+Tab passa da una finestra all'altra, Ctrl+Q chiude quella davanti.
+
+Le tue cose stanno nella home: Documenti, Immagini, Musica, Note...
+La cartella Musica ha già tre brani da ascoltare.
+
+Per chi programma: il Terminale (tra le applicazioni) ha la shell di justOS.
+
+La cartella justScript ha dei programmi di esempio in justScript: un
+doppio clic su un file .as lo avvia (quelli con una vista aprono una
+finestra in just UI); nel Terminale si avviano con il loro nome
+(hello.as) o con justscript (justscript counter, per un progetto).

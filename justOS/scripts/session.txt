@@ -1,0 +1,69 @@
+# Commands typed by `make test` (and `make test-uefi`).
+help
+sysinfo
+dev
+drv
+vol
+disks
+# files
+ls sys:/
+cat sys:/home/welcome.txt
+mkdir ram:/test/deep
+write ram:/test/deep/note.txt hello from justOS
+append ram:/test/deep/note.txt second line
+cp ram:/test/deep/note.txt sys:/home/note.txt
+cat sys:/home/note.txt
+mv sys:/home/note.txt sys:/home/renamed.txt
+ls sys:/home
+rm sys:/home/renamed.txt
+check sys
+unmount ram
+vol
+# programs
+hello world
+info
+calc 6 * 7 + 0.5
+hello --crash
+# messages between programs
+ports
+ipc test
+# apps and their sandbox
+install disegno
+sandbox test
+@sleep 8
+uninstall disegno
+perms who sys:/usr/lib/firefox-esr/firefox-esr
+perms allow dev.justos.esempio files:Immagini
+perms
+perms forget dev.justos.esempio
+# app updates: signed index, damaged download, an open app, a new permission
+updates test
+@sleep 3
+# files carried between windows: moved, copied, never into themselves
+dnd test
+# time zones: summer time, the skipped hour, the network time parser
+tz test
+net test
+# an address by hand (QEMU's network), then back to DHCP
+net manual 10.0.2.15/24 10.0.2.2 10.0.2.3
+@sleep 2
+net
+host justos.dev
+net auto
+@sleep 3
+date
+updates
+mem
+# drivers
+kbd
+drv info ps2mouse
+drv remove ps2mouse
+drv reload ps2kbd
+drv
+# network
+@sleep 2
+net
+ping 10.0.2.2 2
+ps
+uptime
+shutdown

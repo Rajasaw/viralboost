@@ -1,0 +1,102 @@
+# Builds the live CD and the disk image and publishes them as a GitHub
+# release: on a pushed tag v*, or by hand (Actions > Release > Run workflow)
+# with the tag to create.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag of the release (made on the chosen branch if it does not exist)"
+        required: true
+        default: "v0.16.0"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    # The same runner as the build workflow.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tools
+        run: |
+          sudo apt-get update
+          # MinGW, flex and bison build Wine's ntdll.dll with justOS's
+          # changes (tools/linux/winentdll.sh).
+          sudo apt-get install -y nasm gcc-mingw-w64-x86-64 flex bison
+          # rust-toolchain.toml picks the toolchain, targets and rust-src.
+          rustup show
+
+      - name: Unit tests
+        run: make check
+
+      # Secure Boot (docs/avvio-sicuro.md): the same keys for every release,
+      # from the repository's secrets. Without them the build makes new
+      # ones, and users would enroll a new certificate.
+      - name: Secure Boot keys
+        env:
+          SB_KEY: ${{ secrets.JUSTOS_SECUREBOOT_KEY }}
+          SB_CER: ${{ secrets.JUSTOS_SECUREBOOT_CER }}
+          SB_KERNEL: ${{ secrets.JUSTOS_KERNEL_KEY }}
+        run: |
+          if [ -n "$SB_KEY" ] && [ -n "$SB_CER" ] && [ -n "$SB_KERNEL" ]; then
+            mkdir -p ~/.justos-keys
+            printf '%s\n' "$SB_KEY" > ~/.justos-keys/secureboot.key
+            printf '%s' "$SB_CER" | base64 -d > ~/.justos-keys/secureboot.cer
+            printf '%s\n' "$SB_KERNEL" > ~/.justos-keys/kernel.key
+            chmod 600 ~/.justos-keys/*.key
+          else
+            echo "::warning::no Secure Boot keys in the secrets: this release is signed with new ones"
+          fi
+
+      - name: Build
+        run: make image iso
+
+      - name: Package
+        run: |
+          mkdir -p dist
+          cp build/justos.iso dist/justos.iso
+          # The disk image (5 GiB, with Wine) is mostly empty: zipped it is
+          # about 570 MiB, under GitHub's 2 GiB limit for a release file.
+          (cd build && zip -9 ../dist/justos-img.zip justos.img)
+          size=$(stat -c %s dist/justos-img.zip)
+          if [ "$size" -ge 2147483648 ]; then
+            echo "::error::justos-img.zip is $size bytes: over the 2 GiB a release file may have"
+            exit 1
+          fi
+          (cd dist && sha256sum justos.iso justos-img.zip > SHA256SUMS)
+          ls -l dist
+
+      # What the signed index of updates is made from: the system slot and
+      # the store. The key stays off GitHub: the index is signed and
+      # published from a computer that has it (scripts/sign-updates.sh).
+      - name: Updates (unsigned)
+        run: |
+          make "build/justos-$(sed -n 's/^version = "\(.*\)"/\1/p' system/Cargo.toml | head -1).slot"
+          mkdir -p upd/live-root
+          cp -r build/liveroot/store upd/live-root/store
+          cp build/justos-*.slot upd/
+          tar -C upd -cf updates-input.tar .
+          ls -l updates-input.tar
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: updates-input
+          path: updates-input.tar
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --target "$GITHUB_SHA" \
+              --title "justOS $TAG" --notes-file .github/release-notes.md
+          fi

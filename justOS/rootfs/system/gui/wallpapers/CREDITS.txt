@@ -1,0 +1,28 @@
+pixel.qoi, dolomiti.qoi and notte.qoi are painted by tools/assets
+(gen_pixel.py, gen_wallpapers.py) and are part of justOS.
+
+enrosadira.qoi (the default): the Dolomites at alpenglow, the
+wallpaper of the dynamic bar design (docs/design/dynamic-bar/reference).
+
+Photo wallpapers (from Unsplash), cropped and scaled.
+Free to use under the Unsplash License: https://unsplash.com/license
+
+cadini.qoi: Cadini di Misurina
+  Samuel Quek
+  https://unsplash.com/photos/EsZoWxyzBpg
+
+braies.qoi: Lago di Braies
+  Luca Bravo
+  https://unsplash.com/photos/O453M2Liufs
+
+seceda.qoi: Seceda all'alba
+  Justin Luebke
+  https://unsplash.com/photos/nMdaUdsswl4
+
+siusi.qoi: Alpe di Siusi
+  Michiel Ronde
+  https://unsplash.com/photos/p7S6AxykCl0
+
+brenta.qoi: Dolomiti di Brenta
+  Andrea Belussi
+  https://unsplash.com/photos/O-YEpluawy0

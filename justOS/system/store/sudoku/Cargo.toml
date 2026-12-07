@@ -1,0 +1,20 @@
+[package]
+name = "sudoku"
+description = "justOS store program: sudoku"
+version = "1.0.0"
+edition.workspace = true
+publish.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "sudoku"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+justrt.workspace = true
+justui.workspace = true
+
+[lints]
+workspace = true

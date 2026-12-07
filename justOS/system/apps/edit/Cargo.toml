@@ -1,0 +1,19 @@
+[package]
+name = "edit"
+description = "justOS program: text editor"
+version = "1.0.0"
+edition.workspace = true
+publish.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "edit"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+justrt.workspace = true
+
+[lints]
+workspace = true

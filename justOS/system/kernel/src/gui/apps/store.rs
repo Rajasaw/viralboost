@@ -1,0 +1,1137 @@
+//! Negozio: justOS apps that come with the system, and real Linux and Windows
+//! programs from the internet (the catalog, or any GitHub project found by
+//! searching). Each has a page; one click downloads, installs, opens or
+//! removes it, with a ring that fills as the download goes. Aggiornamenti
+//! lists the new versions of installed apps ([`crate::appupdate`]).
+//!
+//! Drawn in just UI: the categories are a ButtonGroup down the sidebar with
+//! Lucide's symbols, the apps ModularPanels, the platform a Tag, GitHub's
+//! projects and files list rows joined by their corners.
+
+use crate::appupdate::{self, Update};
+use crate::dev::input::{Key, KeyEvent};
+use crate::gui::gfx::{Canvas, Rect};
+use crate::gui::res;
+use crate::gui::text::{self, Font};
+use crate::gui::ui;
+use crate::gui::wm::{Action, App};
+use crate::store::{self, Asset, CatalogApp, GhRepo, PackageInfo, Platform};
+use crate::sync::IrqLock;
+use crate::util::Size;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
+const SIDEBAR: i32 = 224;
+/// The categories and their symbols (names of lucide.dev).
+const SECTIONS: [(&str, &str); 11] = [
+    ("Scopri", "compass"),
+    ("Ufficio", "file-text"),
+    ("Multimedia", "music"),
+    ("Giochi", "gamepad-2"),
+    ("Creatività", "palette"),
+    ("Sviluppatori", "code"),
+    ("Strumenti", "wrench"),
+    ("Internet", "globe"),
+    ("Windows", "app-window"),
+    ("Installate", "download"),
+    ("Aggiornamenti", "refresh-cw"),
+];
+const UPDATES: usize = 10;
+const INSTALLED: usize = 9;
+const CARD_H: i32 = 90;
+/// The corners of an app's card (a ModularPanel) and of the featured one.
+const CARD_RAD: i32 = 22;
+const BANNER_RAD: i32 = justkit::kit::size::CARD_RADIUS;
+/// The list rows of GitHub's projects and files: corners and gap.
+const ROW_RAD: i32 = justkit::kit::size::CARD_RADIUS;
+const ROW_GAP: i32 = 4;
+
+/// An update not installed yet for the app `id`.
+fn update_for(id: &str) -> Option<Update> {
+    appupdate::list().into_iter().find(|u| u.id == id && u.state != appupdate::State::Installed)
+}
+
+/// "oggi alle 18:20", "3/11 alle 9:05" or "mai".
+fn when(t: u64) -> String {
+    if t == 0 {
+        return String::from("mai");
+    }
+    let (d, today) = (crate::time::from_epoch(t), crate::time::from_epoch(crate::time::now()));
+    if (d.year, d.month, d.day) == (today.year, today.month, today.day) {
+        format!("oggi alle {}:{:02}", d.hour, d.min)
+    } else {
+        format!("{}/{} alle {}:{:02}", d.day, d.month, d.hour, d.min)
+    }
+}
+
+/// Something the store shows: an app on this computer or one from the
+/// internet.
+#[derive(Clone)]
+enum Item {
+    Local(PackageInfo),
+    Remote(CatalogApp),
+}
+
+impl Item {
+    fn id(&self) -> &str {
+        match self {
+            Item::Local(p) => &p.id,
+            Item::Remote(a) => &a.id,
+        }
+    }
+
+    fn name(&self) -> &str {
+        match self {
+            Item::Local(p) => &p.name,
+            Item::Remote(a) => &a.name,
+        }
+    }
+
+    fn category(&self) -> &str {
+        match self {
+            Item::Local(p) => &p.category,
+            Item::Remote(a) => &a.category,
+        }
+    }
+
+    fn about(&self) -> &str {
+        match self {
+            Item::Local(p) => &p.about,
+            Item::Remote(a) => &a.about,
+        }
+    }
+
+    fn developer(&self) -> &str {
+        match self {
+            Item::Local(p) => &p.developer,
+            Item::Remote(a) => &a.developer,
+        }
+    }
+
+    fn platform(&self) -> Platform {
+        match self {
+            Item::Local(p) => p.platform,
+            Item::Remote(a) => a.platform,
+        }
+    }
+
+    fn installed(&self) -> Option<PackageInfo> {
+        store::installed(self.id())
+    }
+
+    fn matches(&self, q: &str) -> bool {
+        let q = q.to_lowercase();
+        self.name().to_lowercase().contains(&q)
+            || self.about().to_lowercase().contains(&q)
+            || self.category().to_lowercase().contains(&q)
+            || matches!(self, Item::Remote(a) if a.tags.iter().any(|t| t.contains(&q)) || a.command.contains(&q))
+    }
+
+    fn in_section(&self, s: usize) -> bool {
+        let cat = self.category();
+        match s {
+            0 => true,
+            1 => cat == "Ufficio",
+            2 => cat == "Multimedia",
+            3 => cat == "Giochi",
+            4 => cat == "Creatività",
+            5 => cat == "Sviluppatori",
+            6 => cat == "Strumenti",
+            7 => cat == "Internet",
+            8 => self.platform() == Platform::Windows,
+            INSTALLED => self.installed().is_some(),
+            _ => false,
+        }
+    }
+}
+
+/// Searches and release lookups on GitHub, done by a background thread.
+#[derive(Clone)]
+enum Remote {
+    Idle,
+    Busy,
+    Repos(String, Vec<GhRepo>),
+    Release(GhRepo, String, Vec<Asset>),
+    Failed(String),
+}
+
+static REMOTE: IrqLock<Remote> = IrqLock::new(Remote::Idle);
+static CATALOG_READY: IrqLock<bool> = IrqLock::new(false);
+
+/// What the content shows.
+#[derive(Clone)]
+enum View {
+    List,
+    Page(Item),
+    GitHub,
+}
+
+pub struct Store {
+    items: Vec<Item>,
+    section: usize,
+    view: View,
+    hover: Option<Rect>,
+    scroll: i32,
+    search: String,
+    searching: bool,
+    /// Installations started from this window.
+    watching: Vec<String>,
+    /// Shown under the title while the catalog is fetched.
+    note: String,
+}
+
+fn load_items() -> Vec<Item> {
+    // The big programs of Debian's archive first, then justOS's own.
+    let (big, other): (Vec<_>, Vec<_>) = store::catalog().into_iter().partition(|a| !a.deb.is_empty() || !a.tarball.is_empty());
+    let mut v: Vec<Item> = big.into_iter().map(Item::Remote).collect();
+    v.extend(store::available().into_iter().map(Item::Local));
+    v.extend(other.into_iter().map(Item::Remote));
+    v
+}
+
+impl Store {
+    pub fn new() -> Store {
+        *CATALOG_READY.lock() = false;
+        crate::task::spawn("store-catalog", || {
+            let _ = store::refresh_catalog();
+            *CATALOG_READY.lock() = true;
+        });
+        Store {
+            items: load_items(),
+            section: 0,
+            view: View::List,
+            hover: None,
+            scroll: 0,
+            search: String::new(),
+            searching: false,
+            watching: Vec::new(),
+            note: String::from("Aggiorno il catalogo…"),
+        }
+    }
+
+    fn shown(&self) -> Vec<usize> {
+        (0..self.items.len())
+            .filter(|&i| {
+                let it = &self.items[i];
+                if self.search.is_empty() {
+                    it.in_section(self.section)
+                } else {
+                    it.matches(&self.search)
+                }
+            })
+            .collect()
+    }
+
+    fn featured(&self) -> Option<usize> {
+        self.items.iter().position(|i| matches!(i, Item::Remote(a) if a.featured && a.id == "gimp")).or_else(|| self.items.iter().position(|i| matches!(i, Item::Remote(a) if a.featured)))
+    }
+
+    fn content(area: Rect) -> Rect {
+        Rect::new(area.x + SIDEBAR + 8, area.y + 8, area.w - SIDEBAR - 16, area.h - 16)
+    }
+
+    fn banner(area: Rect) -> Rect {
+        let c = Self::content(area);
+        Rect::new(c.x + 12, c.y + 56, c.w - 24, 168)
+    }
+
+    fn show_banner(&self) -> bool {
+        self.section == 0 && self.search.is_empty() && self.featured().is_some()
+    }
+
+    fn grid_top(&self, area: Rect) -> i32 {
+        let c = Self::content(area);
+        if self.show_banner() {
+            Self::banner(area).bottom() + 48
+        } else {
+            c.y + 60
+        }
+    }
+
+    fn card(&self, area: Rect, k: usize) -> Rect {
+        let c = Self::content(area);
+        let cols = if c.w > 620 { 2 } else { 1 };
+        let w = (c.w - 24 - (cols - 1) * 12) / cols;
+        let (col, row) = (k as i32 % cols, k as i32 / cols);
+        Rect::new(c.x + 12 + col * (w + 12), self.grid_top(area) + row * (CARD_H + 12) - self.scroll, w, CARD_H)
+    }
+
+    /// The "search on GitHub" row under the results.
+    fn github_row(&self, area: Rect) -> Rect {
+        let n = self.shown().len();
+        let c = Self::content(area);
+        let cols = if c.w > 620 { 2 } else { 1 };
+        let rows = (n as i32 + cols - 1) / cols;
+        Rect::new(c.x + 12, self.grid_top(area) + rows * (CARD_H + 12) - self.scroll, c.w - 24, 74)
+    }
+
+    fn get_btn(card: Rect) -> Rect {
+        Rect::new(card.right() - 114, card.y + (card.h - 36) / 2, 96, 36)
+    }
+
+    fn place(area: Rect, i: usize) -> Rect {
+        Rect::new(area.x + 12, area.y + 94 + i as i32 * 39, SIDEBAR - 24, 36)
+    }
+
+    fn search_rect(area: Rect) -> Rect {
+        Rect::new(area.x + 12, area.y + 12, SIDEBAR - 24, 42)
+    }
+
+    fn back_btn(area: Rect) -> Rect {
+        let c = Self::content(area);
+        Rect::new(c.x + 12, c.y + 12, 36, 36)
+    }
+
+    fn page_btns(area: Rect) -> [Rect; 2] {
+        let c = Self::content(area);
+        [Rect::new(c.x + 170, c.y + 154, 120, 36), Rect::new(c.x + 300, c.y + 154, 120, 36)]
+    }
+
+    /// Draws an app's icon: its own picture once installed, else a tile in
+    /// its colour with its initials.
+    fn draw_icon(c: &mut Canvas, it: &Item, size: i32, x: i32, y: i32) {
+        if let Some(icon) = store::icon(it.id()) {
+            res::draw_icon(c, &icon, size, x, y);
+            return;
+        }
+        match it {
+            Item::Local(p) => res::draw_icon(c, if p.gui { "window" } else { "terminal" }, size, x, y),
+            Item::Remote(a) => draw_tile(c, Rect::new(x, y, size, size), &a.name, a.color, a.platform),
+        }
+    }
+
+    /// The state of an item's button: (label, primary); "" while installing.
+    fn button_state(&self, it: &Item) -> (&'static str, bool) {
+        if store::job(it.id()).is_some_and(|j| j.result.is_none()) {
+            return ("", false);
+        }
+        match it.installed() {
+            Some(_) if update_for(it.id()).is_some_and(|u| matches!(u.state, appupdate::State::Available | appupdate::State::Failed(_))) => ("Aggiorna", true),
+            Some(_) => ("Apri", false),
+            None => ("Ottieni", true),
+        }
+    }
+
+    fn draw_button(&self, c: &mut Canvas, r: Rect, it: &Item) {
+        let progress = match store::job(it.id()).filter(|j| j.result.is_none()) {
+            Some(j) => Some((j.done, j.total)),
+            None => match update_for(it.id()).map(|u| u.state) {
+                Some(appupdate::State::Downloading { done, total }) => Some((done, total)),
+                _ => None,
+            },
+        };
+        if let Some((done, total)) = progress {
+            draw_ring(c, r, done, total);
+            return;
+        }
+        let (label, primary) = self.button_state(it);
+        ui::button(c, r, label, primary, self.hover == Some(r));
+    }
+
+    /// The button of an item was pressed.
+    fn act(&mut self, it: &Item) -> Action {
+        if store::job(it.id()).is_some_and(|j| j.result.is_none()) {
+            return Action::None;
+        }
+        if self.button_state(it).0 == "Aggiorna" {
+            return self.update(it.id());
+        }
+        if let Some(p) = it.installed() {
+            return if p.gui { Action::Spawn(store::program_path(&p)) } else { Action::Run(p.open.clone()) };
+        }
+        match it {
+            Item::Local(p) => match store::install(&p.id) {
+                Ok(_) => {
+                    let how = if p.gui { "La trovi tra le applicazioni." } else { "Si usa nel Terminale." };
+                    Action::Notify(format!("{} installata", p.name), String::from(how), "store")
+                }
+                Err(e) => Action::Notify(p.name.clone(), format!("Installazione non riuscita: {e}"), "store"),
+            },
+            Item::Remote(a) => {
+                if !crate::net::online() {
+                    return Action::Notify(a.name.clone(), String::from("Serve una connessione a internet."), "store");
+                }
+                store::start_install(a.clone());
+                self.watching.push(a.id.clone());
+                Action::Redraw
+            }
+        }
+    }
+
+    /// Updates one app ("all": every one) in the background.
+    fn update(&mut self, id: &str) -> Action {
+        if !crate::net::online() && update_for(id).is_some_and(|u| u.state != appupdate::State::Ready) {
+            return Action::Notify(String::from("Aggiornamenti"), String::from("Serve una connessione a internet."), "store");
+        }
+        appupdate::install_in_background(id);
+        Action::Redraw
+    }
+
+    // ------------------------------------------------------------------------
+    // Aggiornamenti
+
+    fn check_btn(area: Rect) -> Rect {
+        let c = Self::content(area);
+        Rect::new(c.right() - 160, c.y + 10, 146, 36)
+    }
+
+    fn all_btn(area: Rect) -> Rect {
+        let c = Self::content(area);
+        Rect::new(c.right() - 316, c.y + 10, 146, 36)
+    }
+
+    /// "Aggiorna le app automaticamente": a SettingRow.
+    fn auto_row(area: Rect) -> Rect {
+        let c = Self::content(area);
+        Rect::new(c.x + 12, c.y + 84, c.w - 24, justkit::kit::size::ROW_PAD_Y * 2 + 38)
+    }
+
+    /// Where the SettingRow draws its toggle.
+    fn auto_toggle(area: Rect) -> Rect {
+        let r = Self::auto_row(area);
+        let (w, h) = (justkit::kit::size::TOGGLE_W, justkit::kit::size::TOGGLE_H);
+        Rect::new(r.right() - 18 - w, r.y + (r.h - h) / 2, w, h)
+    }
+
+    /// Where the list of updates starts.
+    fn updates_top(area: Rect) -> i32 {
+        Self::auto_row(area).bottom() + 18
+    }
+
+    fn update_rows(&self, area: Rect, n: usize) -> Vec<Rect> {
+        let c = Self::content(area);
+        let top = Self::updates_top(area);
+        (0..n).map(|i| Rect::new(c.x + 12, top + i as i32 * (CARD_H + 12) - self.scroll, c.w - 24, CARD_H)).collect()
+    }
+
+    fn draw_updates(&mut self, c: &mut Canvas, area: Rect) {
+        let ct = Self::content(area);
+        text::draw(c, Font::Title, ct.x + 14, ct.y + 8, "Aggiornamenti", ui::text());
+        let list = appupdate::list();
+        let open = list.iter().filter(|u| u.state != appupdate::State::Installed).count();
+        let check = Self::check_btn(area);
+        let k = ui::kit();
+        if appupdate::checking() {
+            k.spinner(c, check.x + 20, check.y + check.h / 2, spin());
+            k.text_mid(c, Font::Body, check.x + 44, check.y + check.h / 2, "Controllo…", ui::text_dim());
+        } else {
+            ui::button(c, check, "Controlla ora", false, self.hover == Some(check));
+        }
+        if open > 1 {
+            let all = Self::all_btn(area);
+            ui::button(c, all, "Aggiorna tutte", true, self.hover == Some(all));
+        }
+        let mut line = format!("Ultimo controllo: {}", when(appupdate::last_check()));
+        if let Some(e) = appupdate::last_error() {
+            line.push_str(&format!(" · {e}"));
+        }
+        text::draw(c, Font::Small, ct.x + 16, ct.y + 56, &text::fit(Font::Small, &line, ct.w - 40), ui::text_faint());
+        let row = Self::auto_row(area);
+        let auto = justkit::Row {
+            title: "Aggiorna le app automaticamente",
+            description: Some("Una volta al giorno; un'app aperta si aggiorna quando la chiudi"),
+            icon: ui::symbol("refresh-cw"),
+            hover: self.hover == Some(row),
+            ..Default::default()
+        };
+        k.setting(c, row, [justkit::kit::size::CARD_RADIUS; 4], &auto, appupdate::auto(), ui::WHITE, false);
+        let top = Self::updates_top(area);
+        if list.is_empty() {
+            let w = (ct.w - 24).min(420);
+            let h = k.empty_height(w, true, "Le tue app sono aggiornate", None);
+            k.empty(c, Rect::new(ct.x + (ct.w - w) / 2, top + 12, w, h), ui::symbol("circle-check"), "Le tue app sono aggiornate", None);
+        }
+        let saved = c.clip();
+        c.set_clip(saved.intersect(&Rect::new(ct.x, top - 6, ct.w, ct.bottom() - top + 6)));
+        for (r, u) in self.update_rows(area, list.len()).into_iter().zip(list.iter()) {
+            if r.bottom() < top || r.y > ct.bottom() {
+                continue;
+            }
+            k.modular(c, r, [CARD_RAD; 4], false);
+            match store::icon(&u.id) {
+                Some(icon) => res::draw_icon(c, &icon, 58, r.x + 14, r.y + 14),
+                None => res::draw_icon(c, "window", 58, r.x + 14, r.y + 14),
+            }
+            text::draw(c, Font::Strong16, r.x + 86, r.y + 14, &text::fit(Font::Strong16, &u.name, r.w - 240), ui::text());
+            text::draw(c, Font::Small, r.x + 86, r.y + 38, &format!("Versione {} (prima {})", u.version, u.current), ui::text_dim());
+            let note = if !u.new_permissions.is_empty() && u.state != appupdate::State::Installed {
+                let what: Vec<String> = u.new_permissions.iter().map(|p| crate::sandbox::describe(p)).collect();
+                format!("Chiede anche: {}", what.join(", "))
+            } else {
+                match &u.state {
+                    appupdate::State::Ready if u.in_use() => String::from("Si installa quando chiudi l'app"),
+                    appupdate::State::Ready => String::from("Scaricato"),
+                    appupdate::State::Installed => String::from("Aggiornata"),
+                    appupdate::State::Failed(e) => format!("Non riuscito: {e}"),
+                    appupdate::State::Downloading { .. } => String::from("Scarico…"),
+                    appupdate::State::Available => String::new(),
+                }
+            };
+            text::draw(c, Font::Small, r.x + 86, r.y + 58, &text::fit(Font::Small, &note, r.w - 220), ui::text_faint());
+            let btn = Self::get_btn(r);
+            match &u.state {
+                appupdate::State::Downloading { done, total } => draw_ring(c, btn, *done, *total),
+                appupdate::State::Installed => {}
+                appupdate::State::Ready if !u.needs_approval() && u.in_use() => {}
+                _ => ui::button(c, btn, "Aggiorna", true, self.hover == Some(btn)),
+            }
+        }
+        c.set_clip(saved);
+    }
+
+    fn press_updates(&mut self, area: Rect, ax: i32, ay: i32) -> Action {
+        if Self::check_btn(area).contains(ax, ay) && !appupdate::checking() {
+            if !crate::net::online() {
+                return Action::Notify(String::from("Aggiornamenti"), String::from("Serve una connessione a internet."), "store");
+            }
+            appupdate::check_in_background();
+            return Action::Redraw;
+        }
+        let list = appupdate::list();
+        if list.iter().filter(|u| u.state != appupdate::State::Installed).count() > 1 && Self::all_btn(area).contains(ax, ay) {
+            return self.update("all");
+        }
+        if Self::auto_toggle(area).contains(ax, ay) || Self::auto_row(area).contains(ax, ay) {
+            appupdate::set_auto(!appupdate::auto());
+            return Action::Redraw;
+        }
+        for (r, u) in self.update_rows(area, list.len()).into_iter().zip(list.iter()) {
+            if Self::get_btn(r).contains(ax, ay) && u.state != appupdate::State::Installed && !matches!(u.state, appupdate::State::Downloading { .. }) {
+                return self.update(&u.id);
+            }
+        }
+        Action::Redraw
+    }
+
+    fn remove(&mut self, it: &Item) -> Action {
+        let name = it.name().to_string();
+        if it.installed().is_some_and(|p| p.removes_slowly()) {
+            // dpkg takes a while: in the background, with the ring.
+            store::start_remove(it.id());
+            self.watching.push(it.id().to_string());
+            return Action::Redraw;
+        }
+        match store::remove(it.id()) {
+            Ok(()) => Action::Notify(format!("{name} rimossa"), String::from("Puoi installarla di nuovo quando vuoi."), "store"),
+            Err(e) => Action::Notify(name, format!("Non si è potuta rimuovere: {e}"), "store"),
+        }
+    }
+
+    fn start_github_search(&mut self) {
+        let q = self.search.trim().to_string();
+        if q.is_empty() {
+            return;
+        }
+        *REMOTE.lock() = Remote::Busy;
+        self.view = View::GitHub;
+        self.scroll = 0;
+        crate::task::spawn("store-github", move || {
+            let r = match store::github_search(&q) {
+                Ok(v) => Remote::Repos(q, v),
+                Err(e) => Remote::Failed(e),
+            };
+            *REMOTE.lock() = r;
+        });
+    }
+
+    fn open_repo(&mut self, repo: GhRepo) {
+        *REMOTE.lock() = Remote::Busy;
+        crate::task::spawn("store-github", move || {
+            let r = match store::github_release(&repo.full_name) {
+                Ok((tag, assets)) => Remote::Release(repo, tag, assets),
+                Err(e) => Remote::Failed(e),
+            };
+            *REMOTE.lock() = r;
+        });
+    }
+
+    fn repo_rows(area: Rect, n: usize, scroll: i32) -> Vec<Rect> {
+        let c = Self::content(area);
+        (0..n).map(|i| Rect::new(c.x + 12, c.y + 64 + i as i32 * (62 + ROW_GAP) - scroll, c.w - 24, 62)).collect()
+    }
+
+    /// A page's title beside the back button.
+    fn header(c: &mut Canvas, area: Rect, title: &str) {
+        let ct = Self::content(area);
+        let b = Self::back_btn(area);
+        ui::kit().text_fit(c, Font::Strong20, b.right() + 14, b.y + b.h / 2, ct.right() - b.right() - 30, title, ui::text());
+    }
+
+    fn draw_github(&mut self, c: &mut Canvas, area: Rect) {
+        let ct = Self::content(area);
+        let k = ui::kit();
+        ui::icon_button(c, Self::back_btn(area), "chevron-left", self.hover == Some(Self::back_btn(area)));
+        let state = REMOTE.lock().clone();
+        match state {
+            Remote::Idle | Remote::Busy => {
+                Self::header(c, area, "GitHub");
+                k.spinner(c, ct.x + ct.w / 2, ct.y + 180, spin());
+                text::draw_centered(c, Font::Body, ct.x + ct.w / 2, ct.y + 214, "Cerco su GitHub…", ui::text_dim());
+            }
+            Remote::Failed(e) => {
+                Self::header(c, area, "GitHub");
+                let w = (ct.w - 24).min(460);
+                let h = k.alert_height(w, "danger", None, "GitHub non risponde", Some(&e));
+                k.alert(c, Rect::new(ct.x + (ct.w - w) / 2, ct.y + 120, w, h), "danger", None, "GitHub non risponde", Some(&e));
+            }
+            Remote::Repos(q, repos) => {
+                Self::header(c, area, &format!("«{q}» su GitHub"));
+                if repos.is_empty() {
+                    let w = (ct.w - 24).min(420);
+                    let h = k.empty_height(w, true, "Nessun progetto trovato", None);
+                    k.empty(c, Rect::new(ct.x + (ct.w - w) / 2, ct.y + 120, w, h), ui::symbol("search"), "Nessun progetto trovato", None);
+                }
+                let n = repos.len();
+                for (i, (r, repo)) in Self::repo_rows(area, n, self.scroll).into_iter().zip(repos.iter()).enumerate() {
+                    if r.bottom() < ct.y + 56 || r.y > ct.bottom() {
+                        continue;
+                    }
+                    k.row_box(c, r, justkit::corners(i, n, ROW_RAD, 6, false), self.hover == Some(r), false);
+                    let name = repo.full_name.rsplit('/').next().unwrap_or("");
+                    draw_tile(c, Rect::new(r.x + 12, r.y + 9, 44, 44), name, 0xFF3B_4252, Platform::Linux);
+                    text::draw(c, Font::Strong16, r.x + 70, r.y + 11, &text::fit(Font::Strong16, &repo.full_name, r.w - 200), ui::text());
+                    text::draw(c, Font::Small, r.x + 70, r.y + 34, &text::fit(Font::Small, &repo.description, r.w - 200), ui::text_dim());
+                    let stars = format!("{}", repo.stars);
+                    let sw = text::width(Font::Small, &stars);
+                    k.text_mid(c, Font::Small, r.right() - 20 - sw, r.y + r.h / 2, &stars, ui::text_dim());
+                    k.icon(c, "star", 14, r.right() - 20 - sw - 20, r.y + r.h / 2 - 7, ui::text_dim());
+                }
+            }
+            Remote::Release(repo, tag, assets) => {
+                Self::header(c, area, &repo.full_name);
+                text::draw(c, Font::Body, ct.x + 14, ct.y + 62, &text::fit(Font::Body, &repo.description, ct.w - 30), ui::text_dim());
+                k.caps(c, Font::Caps, ct.x + 14, ct.y + 98, &format!("Ultima versione {tag}"), 1, ui::text_faint());
+                if assets.is_empty() {
+                    text::draw(c, Font::Body, ct.x + 14, ct.y + 130, "Nessuna versione per justOS (Linux statico o Windows x64) in questa release.", ui::text_dim());
+                }
+                let n = assets.len();
+                for (i, (r, a)) in Self::repo_rows(area, n, 0).into_iter().map(|r| r.offset(0, 64)).zip(assets.iter()).enumerate() {
+                    if r.y > ct.bottom() {
+                        break;
+                    }
+                    k.row_box(c, r, justkit::corners(i, n, ROW_RAD, 6, false), false, false);
+                    platform_chip(c, r.x + 16, r.y + 20, a.platform);
+                    text::draw(c, Font::Strong16, r.x + 96, r.y + 12, &text::fit(Font::Strong16, &a.name, r.w - 240), ui::text());
+                    text::draw(c, Font::Small, r.x + 96, r.y + 34, &format!("{}", Size(a.size)), ui::text_dim());
+                    let it = Item::Remote(self.asset_app(&repo, a));
+                    self.draw_button(c, Self::get_btn(r), &it);
+                }
+                text::draw(c, Font::Small, ct.x + 14, ct.bottom() - 26, "Le app di GitHub non sono verificate da justOS: installa solo progetti di cui ti fidi.", ui::text_faint());
+            }
+        }
+    }
+
+    /// A catalog entry for one file of a GitHub release.
+    fn asset_app(&self, repo: &GhRepo, a: &Asset) -> CatalogApp {
+        let mut app = store::app_from_repo(repo, a.platform);
+        app.asset = a.name.clone();
+        if a.platform == Platform::Windows {
+            app.id = format!("{}-win", app.id);
+            app.command = format!("{}w", app.command);
+            app.open = format!("{} --help", app.command);
+        }
+        app
+    }
+
+    fn draw_page(&mut self, c: &mut Canvas, area: Rect, it: &Item) {
+        let ct = Self::content(area);
+        let back = Self::back_btn(area);
+        ui::icon_button(c, back, "chevron-left", self.hover == Some(back));
+        Self::draw_icon(c, it, 128, ct.x + 20, ct.y + 58);
+        text::draw(c, Font::Title, ct.x + 170, ct.y + 60, &text::fit(Font::Title, it.name(), ct.w - 190), ui::text());
+        text::draw(c, Font::Body, ct.x + 170, ct.y + 102, &text::fit(Font::Body, &match it {
+                Item::Remote(a) if !a.size.is_empty() => format!("{} · {} · {}", it.developer(), it.category(), a.size),
+                _ => format!("{} · {}", it.developer(), it.category()),
+            }, ct.w - 300), ui::text_dim());
+        platform_chip(c, ct.x + 170, ct.y + 126, it.platform());
+        let [get, remove] = Self::page_btns(area);
+        self.draw_button(c, get, it);
+        if it.installed().is_some() && store::job(it.id()).is_none_or(|j| j.result.is_some()) {
+            ui::button_danger(c, remove, "Rimuovi", self.hover == Some(remove));
+        }
+        if let Some(j) = store::job(it.id()).filter(|j| j.result.is_none()) {
+            let what = match j.total {
+                Some(_) if j.permille => format!("{} · {} %", j.phase, j.done / 10),
+                Some(t) => format!("{} · {} di {}", j.phase, Size(j.done), Size(t)),
+                None if j.done > 0 => format!("{} · {}", j.phase, Size(j.done)),
+                None => String::from(j.phase),
+            };
+            text::draw(c, Font::Small, get.right() + 16, get.y + 10, &what, ui::text_dim());
+        }
+        c.fill(Rect::new(ct.x + 16, ct.y + 206, ct.w - 32, 1), ui::line());
+        let installed = it.installed();
+        let (version, size, license, kind) = match it {
+            Item::Local(p) => (
+                installed.as_ref().map(|i| i.version.clone()).filter(|v| !v.is_empty()).unwrap_or_else(|| p.version.clone()),
+                format!("{}", Size(p.size)), String::from("—"), String::from(if p.gui { "App" } else { "Terminale" })),
+            Item::Remote(a) => (
+                installed.as_ref().map(|p| p.version.clone()).filter(|v| !v.is_empty()).unwrap_or_else(|| String::from("Ultima")),
+                String::from(if a.github.is_empty() { "—" } else { "GitHub" }),
+                if a.license.is_empty() { String::from("—") } else { a.license.clone() },
+                String::from("Terminale"),
+            ),
+        };
+        let facts = [("Versione", version), ("Fonte", size), ("Licenza", license), ("Tipo", kind)];
+        let fw = (ct.w - 32) / facts.len() as i32;
+        for (k, (label, value)) in facts.iter().enumerate() {
+            let x = ct.x + 16 + k as i32 * fw + fw / 2;
+            let lw = ui::caps_width(label);
+            ui::caps(c, x - lw / 2, ct.y + 222, label, ui::text_faint());
+            text::draw_centered(c, Font::Strong, x, ct.y + 242, &text::fit(Font::Strong, value, fw - 10), ui::text_dim());
+            if k > 0 {
+                c.fill(Rect::new(ct.x + 16 + k as i32 * fw, ct.y + 222, 1, 36), ui::line());
+            }
+        }
+        c.fill(Rect::new(ct.x + 16, ct.y + 276, ct.w - 32, 1), ui::line());
+        ui::kit().caps(c, Font::Caps, ct.x + 16, ct.y + 294, "Descrizione", 1, ui::text_faint());
+        let details = match it {
+            Item::Local(p) => p.details.replace("\\n", "\n"),
+            Item::Remote(a) => a.details.clone(),
+        };
+        let mut body = String::from(it.about());
+        if !details.is_empty() {
+            body.push_str("\n\n");
+            body.push_str(&details);
+        }
+        let declared = match it {
+            Item::Local(p) => p.permissions.clone(),
+            Item::Remote(_) => Vec::new(),
+        };
+        if !declared.is_empty() {
+            let what: Vec<String> = declared.iter().map(|p| crate::sandbox::describe(p)).collect();
+            body.push_str(&format!("\n\nPermessi: può chiederti di usare {}. Lo decidi tu la prima volta, e puoi cambiarlo in Impostazioni, alla voce Privacy delle app.", what.join(", ")));
+        }
+        if let Some(u) = update_for(it.id()) {
+            body.push_str(&format!("\n\nÈ disponibile la versione {} (hai la {}).", u.version, u.current));
+        }
+        if let Item::Remote(a) = it {
+            body.push_str(&format!("\n\nSi usa nel Terminale con il comando «{}».", a.command));
+            if a.platform == Platform::Windows {
+                body.push_str(" È un programma per Windows: justOS lo avvia con winrun, che conosce una parte delle funzioni di Windows.");
+            }
+        }
+        let mut y = ct.y + 326;
+        for para in body.split('\n') {
+            for line in text::wrap(Font::Body, para, ct.w - 40) {
+                if y > ct.bottom() - 20 {
+                    break;
+                }
+                text::draw(c, Font::Body, ct.x + 16, y, &line, ui::text_dim());
+                y += 22;
+            }
+            if para.is_empty() {
+                y += 4;
+            }
+        }
+    }
+}
+
+/// The ring that fills as a download goes, in place of a button.
+fn draw_ring(c: &mut Canvas, r: Rect, done: u64, total: Option<u64>) {
+    let (cx, cy) = (r.x + r.w / 2, r.y + r.h / 2);
+    let frac = match total {
+        Some(t) if t > 0 => (done * 1000 / t) as u32,
+        _ => ((crate::time::uptime_ms() / 3) % 1000) as u32,
+    };
+    c.arc(cx, cy, 14, 3, 1000, ui::cell());
+    c.arc(cx, cy, 14, 3, frac.max(30), ui::text());
+    c.fill_round(Rect::new(cx - 4, cy - 4, 8, 8), 2, ui::text());
+}
+
+/// Where a Spinner is in its turn now.
+fn spin() -> u32 {
+    ((crate::time::uptime_ms() * 1000 / 800) % 1000) as u32
+}
+
+/// A tile in a colour with initials (an app with no picture yet).
+fn draw_tile(c: &mut Canvas, r: Rect, name: &str, color: u32, platform: Platform) {
+    let rad = r.w * 30 / 128;
+    c.fill_round_grad(r, rad, color, crate::gui::gfx::mix(color, 0xFF10_0C10, 110));
+    let mut initials: String = name.chars().filter(|ch| ch.is_alphanumeric()).take(2).collect();
+    if let Some(f) = initials.chars().next() {
+        initials = f.to_uppercase().chain(initials.chars().skip(1)).collect();
+    }
+    let font = if r.w >= 96 {
+        Font::Title
+    } else if r.w >= 56 {
+        Font::Display
+    } else {
+        Font::Strong
+    };
+    let (lh, _) = text::metrics(font);
+    text::draw_centered(c, font, r.x + r.w / 2, r.y + (r.h - lh) / 2 - r.h / 16, &initials, 0xFFFF_FFFF);
+    if r.w >= 56 {
+        let bw = r.w * 34 / 128;
+        let badge = Rect::new(r.right() - bw - r.w / 12, r.bottom() - r.h * 34 / 128, bw, r.h * 22 / 128);
+        c.fill_round(badge, badge.h / 3, 0x8C00_0000);
+        let label = if platform == Platform::Windows { "win" } else { ">_" };
+        let (sh, _) = text::metrics(Font::Small);
+        text::draw_centered(c, Font::Small, badge.x + badge.w / 2, badge.y + (badge.h - sh) / 2, label, 0xFFFF_FFFF);
+    }
+}
+
+/// The platform, as just UI's Tag with its symbol: justOS's own apps
+/// white ("info"), the others grey.
+fn platform_chip(c: &mut Canvas, x: i32, y: i32, p: Platform) {
+    let (icon, tone) = match p {
+        Platform::Justos => ("sparkles", "info"),
+        Platform::Windows => ("app-window", "neutral"),
+        Platform::Linux => ("terminal", "neutral"),
+    };
+    ui::kit().tag(c, x, y, p.name(), ui::symbol(icon), tone);
+}
+
+impl App for Store {
+    fn title(&self) -> String {
+        String::from("Negozio")
+    }
+
+    fn icon(&self) -> &str {
+        "store"
+    }
+
+    fn kind(&self) -> &'static str {
+        "store"
+    }
+
+    fn size(&self) -> (i32, i32) {
+        (960, 620)
+    }
+
+    fn resizable(&self) -> bool {
+        true
+    }
+
+    fn sidebar(&self) -> i32 {
+        SIDEBAR
+    }
+
+    fn draw(&mut self, c: &mut Canvas, area: Rect, _blur: &Canvas, focused: bool) {
+        ui::search_field(c, Self::search_rect(area), &self.search, "Cerca app", self.searching && focused);
+        let k = ui::kit();
+        k.caps(c, Font::Caps, area.x + 22, area.y + 70, "Categorie", 2, ui::text_faint());
+        // The categories: a ButtonGroup, the one shown a pill.
+        let chosen = (self.search.is_empty() && matches!(self.view, View::List)).then_some(self.section);
+        for (i, (name, icon)) in SECTIONS.iter().enumerate() {
+            let r = Self::place(area, i);
+            let radii = justkit::group_corners(i, SECTIONS.len(), chosen, 20, 6, false);
+            k.segment(c, r, radii, name, ui::symbol(icon), chosen == Some(i), self.hover == Some(r), false, false);
+            let n = if i == UPDATES { appupdate::pending_count() } else { 0 };
+            if n > 0 {
+                // How many updates wait: a small white pill at the end.
+                let label = format!("{n}");
+                let w = text::width(Font::Small, &label) + 14;
+                let badge = Rect::new(r.right() - w - 10, r.y + (r.h - 20) / 2, w, 20);
+                let on = chosen == Some(i);
+                c.fill_round(badge, 10, if on { ui::INK } else { ui::ACCENT });
+                k.text_center(c, Font::Small, badge.x + w / 2, badge.y + 10, &label, if on { ui::WHITE } else { ui::INK });
+            }
+        }
+        let ct = Self::content(area);
+        let saved = c.clip();
+        c.set_clip(saved.intersect(&ct));
+        match self.view.clone() {
+            View::Page(it) => {
+                self.draw_page(c, area, &it);
+                c.set_clip(saved);
+                return;
+            }
+            View::GitHub => {
+                self.draw_github(c, area);
+                c.set_clip(saved);
+                return;
+            }
+            View::List => {}
+        }
+        if self.section == UPDATES && self.search.is_empty() {
+            self.draw_updates(c, area);
+            c.set_clip(saved);
+            return;
+        }
+        let title = if self.search.is_empty() { SECTIONS[self.section].0 } else { "Risultati" };
+        text::draw(c, Font::Title, ct.x + 14, ct.y + 8, title, ui::text());
+        let k = ui::kit();
+        if !self.note.is_empty() {
+            text::draw_right(c, Font::Small, ct.right() - 16, ct.y + 22, &self.note, ui::text_faint());
+        }
+        let shown = self.shown();
+        if self.show_banner() {
+            let b = Self::banner(area);
+            if let Some(fi) = self.featured() {
+                let it = self.items[fi].clone();
+                // A ModularPanel with a soft light in its corner.
+                k.modular(c, b, [BANNER_RAD; 4], self.hover == Some(b));
+                c.glow_round(b, BANNER_RAD, b.x + b.w / 5, b.y, b.w * 2 / 3, ui::GLOW, 170);
+                k.tag(c, b.x + 28, b.y + 20, "In evidenza", ui::symbol("star"), "info");
+                text::draw(c, Font::Title, b.x + 28, b.y + 44, it.name(), ui::text());
+                for (k, l) in text::wrap(Font::Body, it.about(), b.w - 260).iter().take(2).enumerate() {
+                    text::draw(c, Font::Body, b.x + 28, b.y + 88 + k as i32 * 22, l, ui::text_dim());
+                }
+                Self::draw_icon(c, &it, 112, b.right() - 150, b.y + 28);
+                let btn = Rect::new(b.x + 28, b.bottom() - 52, 104, 36);
+                self.draw_button(c, btn, &it);
+            }
+            k.caps(c, Font::Caps, ct.x + 16, b.bottom() + 20, "Tutte le app", 2, ui::text_faint());
+        }
+        if shown.is_empty() && self.search.is_empty() {
+            let msg = if self.section == INSTALLED { "Nessuna app installata dal Negozio" } else { "Nessuna app" };
+            let w = (ct.w - 24).min(420);
+            let h = k.empty_height(w, true, msg, None);
+            k.empty(c, Rect::new(ct.x + (ct.w - w) / 2, self.grid_top(area) + 12, w, h), ui::symbol("package-open"), msg, None);
+        }
+        for (n, &i) in shown.iter().enumerate() {
+            let r = self.card(area, n);
+            if r.bottom() < ct.y || r.y > ct.bottom() {
+                continue;
+            }
+            let it = self.items[i].clone();
+            k.modular(c, r, [CARD_RAD; 4], self.hover == Some(r));
+            Self::draw_icon(c, &it, 58, r.x + 16, r.y + 16);
+            text::draw(c, Font::Strong16, r.x + 90, r.y + 14, &text::fit(Font::Strong16, it.name(), r.w - 220), ui::text());
+            platform_chip(c, r.x + 90, r.y + 38, it.platform());
+            text::draw(c, Font::Small, r.x + 90, r.y + 64, &text::fit(Font::Small, it.about(), r.w - 220), ui::text_faint());
+            self.draw_button(c, Self::get_btn(r), &it);
+        }
+        if !self.search.is_empty() {
+            let g = self.github_row(area);
+            if g.y < ct.bottom() {
+                // A ListItem with its chevron.
+                let title = format!("Cerca «{}» su GitHub", self.search);
+                let row = justkit::Row {
+                    title: &title,
+                    description: Some("Programmi Linux e Windows dai progetti open source"),
+                    icon: ui::symbol("search"),
+                    chevron: justkit::Chevron::Right,
+                    hover: self.hover == Some(g),
+                    ..Default::default()
+                };
+                k.row(c, g, [CARD_RAD; 4], &row);
+            }
+        }
+        c.set_clip(saved);
+    }
+
+    fn press(&mut self, x: i32, y: i32, _double: bool, area: Rect) -> Action {
+        let (ax, ay) = (area.x + x, area.y + y);
+        if Self::search_rect(area).contains(ax, ay) {
+            self.searching = true;
+            self.view = View::List;
+            return Action::Redraw;
+        }
+        self.searching = false;
+        for i in 0..SECTIONS.len() {
+            if Self::place(area, i).contains(ax, ay) {
+                self.section = i;
+                self.view = View::List;
+                self.scroll = 0;
+                self.search.clear();
+                return Action::Redraw;
+            }
+        }
+        match self.view.clone() {
+            View::Page(it) => {
+                if Self::back_btn(area).contains(ax, ay) {
+                    self.view = View::List;
+                    return Action::Redraw;
+                }
+                let [get, remove] = Self::page_btns(area);
+                if get.contains(ax, ay) {
+                    return self.act(&it);
+                }
+                if remove.contains(ax, ay) && it.installed().is_some() {
+                    return self.remove(&it);
+                }
+                return Action::None;
+            }
+            View::GitHub => {
+                if Self::back_btn(area).contains(ax, ay) {
+                    let st = REMOTE.lock().clone();
+                    match st {
+                        Remote::Release(..) if !self.search.is_empty() => self.start_github_search(),
+                        _ => self.view = View::List,
+                    }
+                    return Action::Redraw;
+                }
+                let st = REMOTE.lock().clone();
+                match st {
+                    Remote::Repos(_, repos) => {
+                        for (r, repo) in Self::repo_rows(area, repos.len(), self.scroll).into_iter().zip(repos) {
+                            if r.contains(ax, ay) {
+                                self.open_repo(repo);
+                                return Action::Redraw;
+                            }
+                        }
+                    }
+                    Remote::Release(repo, _, assets) => {
+                        for (r, a) in Self::repo_rows(area, assets.len(), 0).into_iter().map(|r| r.offset(0, 64)).zip(assets.iter()) {
+                            if Self::get_btn(r).contains(ax, ay) {
+                                let it = Item::Remote(self.asset_app(&repo, a));
+                                return self.act(&it);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                return Action::Redraw;
+            }
+            View::List => {}
+        }
+        if self.section == UPDATES && self.search.is_empty() {
+            return self.press_updates(area, ax, ay);
+        }
+        if self.show_banner() {
+            let b = Self::banner(area);
+            if let Some(fi) = self.featured() {
+                let it = self.items[fi].clone();
+                if Rect::new(b.x + 28, b.bottom() - 52, 104, 36).contains(ax, ay) {
+                    return self.act(&it);
+                }
+                if b.contains(ax, ay) {
+                    self.view = View::Page(it);
+                    return Action::Redraw;
+                }
+            }
+        }
+        for (k, &i) in self.shown().iter().enumerate() {
+            let r = self.card(area, k);
+            let it = self.items[i].clone();
+            if Self::get_btn(r).contains(ax, ay) {
+                return self.act(&it);
+            }
+            if r.contains(ax, ay) {
+                self.view = View::Page(it);
+                return Action::Redraw;
+            }
+        }
+        if !self.search.is_empty() && self.github_row(area).contains(ax, ay) {
+            self.start_github_search();
+        }
+        Action::Redraw
+    }
+
+    fn hover(&mut self, at: Option<(i32, i32)>, area: Rect) -> bool {
+        let mut targets: Vec<Rect> = (0..SECTIONS.len()).map(|i| Self::place(area, i)).collect();
+        match &self.view {
+            View::Page(_) => {
+                targets.push(Self::back_btn(area));
+                targets.extend(Self::page_btns(area));
+            }
+            View::GitHub => {
+                targets.push(Self::back_btn(area));
+                if let Remote::Repos(_, r) = &*REMOTE.lock() {
+                    targets.extend(Self::repo_rows(area, r.len(), self.scroll));
+                }
+            }
+            View::List if self.section == UPDATES && self.search.is_empty() => {
+                targets.push(Self::check_btn(area));
+                targets.push(Self::all_btn(area));
+                targets.push(Self::auto_row(area));
+                for r in self.update_rows(area, appupdate::list().len()) {
+                    targets.push(Self::get_btn(r));
+                }
+            }
+            View::List => {
+                if self.show_banner() {
+                    let b = Self::banner(area);
+                    targets.push(Rect::new(b.x + 28, b.bottom() - 52, 104, 36));
+                    targets.push(b);
+                }
+                for k in 0..self.shown().len() {
+                    let r = self.card(area, k);
+                    targets.push(Self::get_btn(r));
+                    targets.push(r);
+                }
+                if !self.search.is_empty() {
+                    targets.push(self.github_row(area));
+                }
+            }
+        }
+        let h = at.and_then(|(x, y)| targets.into_iter().find(|r| r.contains(area.x + x, area.y + y)));
+        let changed = h != self.hover;
+        self.hover = h;
+        changed
+    }
+
+    fn key(&mut self, ev: KeyEvent) -> Action {
+        if ev.key == Key::Escape {
+            self.view = View::List;
+            self.search.clear();
+            self.searching = false;
+            return Action::Redraw;
+        }
+        if self.searching && ev.key == Key::Enter && !self.search.trim().is_empty() && self.shown().is_empty() {
+            self.start_github_search();
+            return Action::Redraw;
+        }
+        if self.searching && ui::edit_text(&mut self.search, &ev, 40) {
+            self.scroll = 0;
+            self.view = View::List;
+            return Action::Redraw;
+        }
+        Action::None
+    }
+
+    fn scroll(&mut self, lines: i32) -> bool {
+        if matches!(self.view, View::Page(_)) {
+            return false;
+        }
+        let old = self.scroll;
+        let n = match &self.view {
+            View::GitHub => match &*REMOTE.lock() {
+                Remote::Repos(_, r) => r.len() as i32 * 70,
+                _ => 0,
+            },
+            _ if self.section == UPDATES && self.search.is_empty() => appupdate::list().len() as i32 * (CARD_H + 10) + 160,
+            _ => (self.shown().len() as i32 + 1) / 2 * (CARD_H + 12) + 300,
+        };
+        self.scroll = (self.scroll + lines * 40).clamp(0, (n - 300).max(0));
+        old != self.scroll
+    }
+
+    fn animating(&self) -> bool {
+        self.watching.iter().any(|id| store::job(id).is_some())
+            || matches!(self.view, View::GitHub) && matches!(*REMOTE.lock(), Remote::Busy)
+            || appupdate::checking()
+            || appupdate::list().iter().any(|u| matches!(u.state, appupdate::State::Downloading { .. }))
+    }
+
+    fn frame(&mut self) -> bool {
+        // Finished installations: tell, and forget them.
+        let mut done = Vec::new();
+        for id in &self.watching {
+            if let Some(Some(r)) = store::job(id).map(|j| j.result) {
+                done.push((id.clone(), r));
+            }
+        }
+        for (id, r) in done {
+            let removing = store::job(&id).is_some_and(|j| j.removing);
+            store::clear_job(&id);
+            self.watching.retain(|w| *w != id);
+            let installed = store::installed(&id);
+            let name = installed
+                .as_ref()
+                .map(|p| p.name.clone())
+                .or_else(|| self.items.iter().find(|i| i.id() == id).map(|i| i.name().to_string()))
+                .unwrap_or_else(|| id.clone());
+            let how = if installed.as_ref().is_some_and(|p| p.gui) { "La trovi tra le applicazioni." } else { "Si usa nel Terminale." };
+            match (r, removing) {
+                (Ok(()), false) => crate::gui::notify(&format!("{name} installata"), how, "store"),
+                (Ok(()), true) => crate::gui::notify(&format!("{name} rimossa"), "Puoi installarla di nuovo quando vuoi.", "store"),
+                (Err(e), false) => crate::gui::notify(&name, &format!("Installazione non riuscita: {e}"), "store"),
+                (Err(e), true) => crate::gui::notify(&name, &format!("Non si è potuta rimuovere: {e}"), "store"),
+            }
+        }
+        true
+    }
+
+    fn tick(&mut self) -> bool {
+        if core::mem::take(&mut *CATALOG_READY.lock()) {
+            self.items = load_items();
+            self.note.clear();
+            return true;
+        }
+        // Updates change from the service's thread.
+        matches!(self.view, View::GitHub) || self.section == UPDATES || appupdate::pending_count() > 0
+    }
+}
